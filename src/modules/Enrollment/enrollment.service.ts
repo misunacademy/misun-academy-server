@@ -443,7 +443,16 @@ const initiateEnrollment = async (
                 status: Status.Failed,
             }).session(session).lean();
 
-            if (failedPayment && existingPending.status === EnrollmentStatus.Pending) {
+            // Bug fix: previously only `EnrollmentStatus.Pending` was checked,
+            // so a `PaymentPending` enrollment with a failed payment was silently
+            // returned as "isExisting: true" — which surfaced the
+            // "You already have an open enrollment" conflict error on the UI.
+            // Now both Pending and PaymentPending enrollments are retired when a
+            // failed payment exists, so a fresh retry enrollment can be created.
+            if (failedPayment && (
+                existingPending.status === EnrollmentStatus.Pending ||
+                existingPending.status === EnrollmentStatus.PaymentPending
+            )) {
                 await EnrollmentModel.findByIdAndUpdate(
                     existingPending._id,
                     { status: EnrollmentStatus.PaymentFailed },
