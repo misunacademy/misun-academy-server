@@ -1,70 +1,32 @@
 import mongoose from 'mongoose';
 import env from '../config/env.js';
-import { EnrollmentModel } from '../modules/Enrollment/enrollment.model.js';
-import { EnrollmentStatus } from '../types/common.js';
+import {
+    reconcileEnrollmentRetryIndex,
+} from '../utils/enrollmentIndexMaintenance.js';
 
-const INDEX_NAME = 'userId_1_batchId_1';
-const RETRYABLE_UNIQUE_STATUSES = [
-    EnrollmentStatus.Pending,
-    EnrollmentStatus.PaymentPending,
-    EnrollmentStatus.Active,
-    EnrollmentStatus.Completed,
-    EnrollmentStatus.Suspended,
-];
-
+/**
+ * One-off (idempotent) migration for databases created before the enrollment
+ * uniqueness index became partial. Safe to run repeatedly; the server also runs
+ * the same reconciliation on boot (see ensureEnrollmentRetryIndex).
+ */
 const migrateEnrollmentRetryIndex = async () => {
     await mongoose.connect(env.MONGO_URI);
 
     try {
-        const duplicateGroups = await EnrollmentModel.aggregate([
-            {
-                $match: {
-                    status: { $in: RETRYABLE_UNIQUE_STATUSES },
-                },
-            },
-            {
-                $group: {
-                    _id: { userId: '$userId', batchId: '$batchId' },
-                    ids: { $push: '$_id' },
-                    count: { $sum: 1 },
-                },
-            },
-            { $match: { count: { $gt: 1 } } },
-            { $limit: 20 },
-        ]);
+        const result = await reconcileEnrollmentRetryIndex();
 
-        if (duplicateGroups.length > 0) {
+        if (result.status === 'blocked') {
             throw new Error(
-                `Cannot create retry index: ${duplicateGroups.length} duplicate active user/batch groups found. Resolve these records first: ${JSON.stringify(duplicateGroups)}`
+                `Cannot create retry index: ${result.duplicateGroups.length} duplicate live user/batch group(s) found. ` +
+                `Resolve these records first: ${JSON.stringify(result.duplicateGroups)}`
             );
         }
 
-        const indexes = await EnrollmentModel.collection.indexes();
-        const currentIndex = indexes.find((index) => index.name === INDEX_NAME);
-        if (currentIndex) {
-            const isAlreadyPartial = JSON.stringify(currentIndex.partialFilterExpression) ===
-                JSON.stringify({ status: { $in: RETRYABLE_UNIQUE_STATUSES } });
-
-            if (!isAlreadyPartial) {
-                await EnrollmentModel.collection.dropIndex(INDEX_NAME);
-            } else {
-                console.log('Enrollment retry index is already configured.');
-                return;
-            }
-        }
-
-        await EnrollmentModel.collection.createIndex(
-            { userId: 1, batchId: 1 },
-            {
-                name: INDEX_NAME,
-                unique: true,
-                partialFilterExpression: {
-                    status: { $in: RETRYABLE_UNIQUE_STATUSES },
-                },
-            }
+        console.log(
+            result.status === 'migrated'
+                ? 'Enrollment retry index migration completed.'
+                : 'Enrollment retry index is already configured.'
         );
-
-        console.log('Enrollment retry index migration completed.');
     } finally {
         await mongoose.disconnect();
     }

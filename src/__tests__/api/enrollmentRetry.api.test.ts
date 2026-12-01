@@ -197,6 +197,70 @@ describe('POST /api/v1/enrollments — retry after an abandoned gateway attempt'
     );
   });
 
+  it('retries after a failed payment on the same enrollment row (production regression)', async () => {
+    await clearTestDB();
+
+    const learner = await signUpAndSignIn();
+    const admin = await createAdmin();
+    const course = await createCourse(admin._id, {
+      title: `Failed Retry Course ${Date.now()}`,
+      slug: `failed-retry-course-${Date.now()}`,
+    });
+    const batch = await createBatch(course._id, {
+      price: 5000,
+      currency: 'BDT',
+      status: BatchStatus.Upcoming,
+      enrollmentStartDate: new Date(Date.now() - 24 * 60 * 60 * 1000),
+      enrollmentEndDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    });
+
+    // First attempt already failed: enrollment retired to payment-failed and
+    // the gateway payment is failed. Before the fix the retry inserted a second
+    // enrollment row and died on the unique (userId, batchId) index with
+    // "You already have an open enrollment for this batch".
+    const failedEnrollment = await EnrollmentModel.create({
+      userId: learner.id,
+      batchId: batch._id,
+      status: EnrollmentStatus.PaymentFailed,
+    });
+
+    await PaymentModel.create({
+      userId: learner.id,
+      batchId: batch._id,
+      enrollmentRef: failedEnrollment._id,
+      transactionId: 'MA_FAILED_TXN_0001',
+      amount: 5000,
+      currency: 'BDT',
+      status: Status.Failed,
+      method: 'SSLCommerz',
+      gatewayResponse: { status: 'FAILED', cardType: 'VISA-Debit' },
+    });
+
+    const retry = await request(app)
+      .post('/api/v1/enrollments')
+      .set('Cookie', learner.cookieHeader)
+      .set('Origin', TRUSTED_ORIGIN)
+      .send({ batchId: batch._id.toString() });
+
+    expect(retry.status).toBe(200);
+    expect(retry.body.success).toBe(true);
+    expect(retry.body.data.paymentUrl).toContain('sslcommerz.com');
+    expect(retry.body.data.transactionId).not.toBe('MA_FAILED_TXN_0001');
+
+    // Exactly one enrollment row; the failed attempt was revived, not duplicated.
+    expect(await EnrollmentModel.countDocuments({ userId: learner.id, batchId: batch._id })).toBe(1);
+    const revived = await EnrollmentModel.findById(failedEnrollment._id).lean();
+    expect(revived?.status).toBe(EnrollmentStatus.PaymentPending);
+
+    // The new gateway session is recorded on the same payment row and the old
+    // attempt is kept for audit.
+    const payment = await PaymentModel.findOne({ enrollmentRef: failedEnrollment._id }).lean();
+    expect(payment?.status).toBe(Status.Pending);
+    expect(payment?.transactionId).toBe(retry.body.data.transactionId);
+    expect(payment?.gatewayResponse?.supersededTranIds).toContain('MA_FAILED_TXN_0001');
+    expect(payment?.gatewayResponse?.cardType).toBe('VISA-Debit');
+  });
+
   it('refuses to charge again while a manual payment is under verification', async () => {
     await clearTestDB();
 

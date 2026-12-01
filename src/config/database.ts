@@ -4,6 +4,7 @@ import env from "./env.js";
 import { logger } from "./logger.js";
 import { EnrollmentCounterModel } from "../modules/Enrollment/enrollmentCounter.model.js";
 import { StudentIdCounterModel } from "../modules/User/studentIdCounter.model.js";
+import { ensureEnrollmentRetryIndex } from "../utils/enrollmentIndexMaintenance.js";
 
 const CONNECT_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
 
@@ -55,6 +56,11 @@ export const connectDB = async (poolSize = 10) => {
                 ensureCollection(EnrollmentCounterModel),
                 ensureCollection(StudentIdCounterModel),
             ]);
+
+            // Schema migrations that must exist before the first checkout.
+            // Non-fatal: retries reuse rows even if the DB user lacks index
+            // privileges (the failure is logged for operators).
+            await ensureEnrollmentRetryIndex();
 
             await initializeAuth();
             logger.info('Better Auth initialized');

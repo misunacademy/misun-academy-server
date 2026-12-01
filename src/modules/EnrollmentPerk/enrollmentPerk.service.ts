@@ -692,26 +692,91 @@ const grantPerksForEnrollment = async ({
                         accessExtendedUntil = new Date(Date.now() + benefit.accessDuration.days * 24 * 60 * 60 * 1000);
                     }
 
-                    // 5. Create complimentary active enrollment for the bonus course
-                    const createdEnrollment = await EnrollmentModel.create(
-                        [
-                            {
-                                userId: enrollment.userId,
-                                batchId: targetBatch._id,
-                                enrollmentId: perkEnrollmentId,
-                                status: EnrollmentStatus.Active,
-                                accessType: 'special',
-                                enrolledAt: new Date(),
-                                accessExtendedUntil,
-                                grantedViaPerk: true,
-                                perkRuleId: rule._id,
-                                perkSourceEnrollmentId: enrollment._id,
-                            },
-                        ],
-                        { session }
-                    );
+                    // 5. Attach the perk to the learner's existing row for this
+                    //    batch when an unfinished attempt is already present.
+                    //    Inserting a second (userId, batchId) document fails on
+                    //    legacy strict indexes (E11000) — the exact error learners
+                    //    saw when retrying checkout.
+                    const existingAttempt = await EnrollmentModel.findOne({
+                        userId: enrollment.userId,
+                        batchId: targetBatch._id,
+                    })
+                        .select('_id status enrolledAt')
+                        .session(session)
+                        .lean();
 
-                    const targetEnrollment = createdEnrollment[0];
+                    let targetEnrollment: any;
+                    let targetHistoryFrom = EnrollmentStatus.Pending;
+
+                    if (existingAttempt) {
+                        const revivableStatuses: EnrollmentStatus[] = [
+                            EnrollmentStatus.Pending,
+                            EnrollmentStatus.PaymentPending,
+                            EnrollmentStatus.PaymentFailed,
+                            EnrollmentStatus.Expired,
+                        ];
+
+                        if (!revivableStatuses.includes(existingAttempt.status)) {
+                            logger.warn(
+                                {
+                                    userId: enrollment.userId,
+                                    batchId: targetBatch._id,
+                                    status: existingAttempt.status,
+                                },
+                                'Perk skipped: learner already has a non-revivable enrollment in the target batch'
+                            );
+                            continue;
+                        }
+
+                        const revived = await EnrollmentModel.findOneAndUpdate(
+                            { _id: existingAttempt._id, status: existingAttempt.status },
+                            {
+                                $set: {
+                                    enrollmentId: perkEnrollmentId,
+                                    status: EnrollmentStatus.Active,
+                                    accessType: 'special',
+                                    enrolledAt: existingAttempt.enrolledAt || new Date(),
+                                    accessExtendedUntil,
+                                    grantedViaPerk: true,
+                                    perkRuleId: rule._id,
+                                    perkSourceEnrollmentId: enrollment._id,
+                                    statusChangeReason: `Perk granted from rule "${rule.title}"`,
+                                },
+                            },
+                            { new: true, session }
+                        );
+
+                        if (!revived) {
+                            throw new ApiError(
+                                StatusCodes.CONFLICT,
+                                'Target enrollment changed while granting the perk. Please retry.'
+                            );
+                        }
+
+                        targetEnrollment = revived;
+                        targetHistoryFrom = existingAttempt.status;
+                    } else {
+                        // Create complimentary active enrollment for the bonus course
+                        const createdEnrollment = await EnrollmentModel.create(
+                            [
+                                {
+                                    userId: enrollment.userId,
+                                    batchId: targetBatch._id,
+                                    enrollmentId: perkEnrollmentId,
+                                    status: EnrollmentStatus.Active,
+                                    accessType: 'special',
+                                    enrolledAt: new Date(),
+                                    accessExtendedUntil,
+                                    grantedViaPerk: true,
+                                    perkRuleId: rule._id,
+                                    perkSourceEnrollmentId: enrollment._id,
+                                },
+                            ],
+                            { session }
+                        );
+
+                        targetEnrollment = createdEnrollment[0];
+                    }
 
                     // Append status history inside the same transaction
                     await EnrollmentStatusHistoryModel.create(
@@ -720,7 +785,7 @@ const grantPerksForEnrollment = async ({
                                 enrollmentId: targetEnrollment._id,
                                 userId: enrollment.userId,
                                 batchId: targetBatch._id,
-                                from: EnrollmentStatus.Pending,
+                                from: targetHistoryFrom,
                                 to: EnrollmentStatus.Active,
                                 actorType: isBackfill ? 'admin' : 'system',
                                 actorId: actor?.id ? new mongoose.Types.ObjectId(actor.id) : undefined,
