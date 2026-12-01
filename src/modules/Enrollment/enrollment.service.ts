@@ -208,6 +208,34 @@ const assertBatchAcceptsEnrollment = (batch: any): void => {
 };
 
 /**
+ * Statuses that represent an unfinished checkout attempt. A learner may
+ * legitimately start a new payment attempt from any of these, so every path
+ * that would create an enrollment must *revive the existing row* instead of
+ * inserting a second (userId, batchId) document. Older databases still carry
+ * the original strict unique index on that pair, so a duplicate insert fails
+ * with E11000 ("You already have an open enrollment for this batch").
+ */
+export const REUSABLE_ENROLLMENT_STATUSES: EnrollmentStatus[] = [
+    EnrollmentStatus.Pending,
+    EnrollmentStatus.PaymentPending,
+    EnrollmentStatus.PaymentFailed,
+    EnrollmentStatus.Expired,
+];
+
+const findReusableEnrollment = async (params: {
+    userId: unknown;
+    batchId: unknown;
+    session: mongoose.ClientSession;
+}) =>
+    EnrollmentModel.findOne({
+        userId: params.userId,
+        batchId: params.batchId,
+        status: { $in: REUSABLE_ENROLLMENT_STATUSES },
+    })
+        .session(params.session)
+        .lean();
+
+/**
  * Shared enrollment entry point. Every path that creates an Enrollment
  * document (learner self-enroll, admin grant-access, manual payment) funnels
  * through here. Enforces the same invariants regardless of channel:
@@ -304,24 +332,64 @@ const createEnrollment = async ({
             initialStatus = EnrollmentStatus.PaymentPending;
         }
 
-        // 7. Create enrollment (no enrollmentId unless admin special-access).
-        const created = await EnrollmentModel.create(
-            [
-                {
-                    userId,
-                    batchId,
-                    status: initialStatus,
-                    accessType,
-                    ...(enrollmentId ? { enrollmentId } : {}),
-                    ...(initialStatus === EnrollmentStatus.Active
-                        ? { enrolledAt: new Date() }
-                        : {}),
-                },
-            ],
-            { session }
-        );
+        // 6. Reuse an unfinished attempt instead of inserting a second row.
+        //
+        //    Manual payment / admin grant flows already look for an open row
+        //    first, but this guard closes the race between that lookup and the
+        //    insert (and any future caller). Without it, a concurrent duplicate
+        //    insert trips the legacy strict unique index in older databases.
+        const reusable = await findReusableEnrollment({ userId, batchId, session });
 
-        const enrollment = created[0];
+        let enrollment: any;
+        let historyFrom: EnrollmentStatus;
+
+        if (reusable) {
+            const revived = await EnrollmentModel.findOneAndUpdate(
+                { _id: reusable._id, status: reusable.status },
+                {
+                    $set: {
+                        status: initialStatus,
+                        accessType,
+                        ...(enrollmentId ? { enrollmentId } : {}),
+                        ...(initialStatus === EnrollmentStatus.Active
+                            ? { enrolledAt: reusable.enrolledAt || new Date() }
+                            : {}),
+                        statusChangeReason: `Reused after ${reusable.status} attempt`,
+                    },
+                },
+                { new: true, session }
+            );
+
+            if (!revived) {
+                throw new ApiError(
+                    StatusCodes.CONFLICT,
+                    'Your enrollment changed while starting a new attempt. Please refresh and try again.'
+                );
+            }
+
+            enrollment = revived;
+            historyFrom = reusable.status;
+        } else {
+            // 7. Create enrollment (no enrollmentId unless admin special-access).
+            const created = await EnrollmentModel.create(
+                [
+                    {
+                        userId,
+                        batchId,
+                        status: initialStatus,
+                        accessType,
+                        ...(enrollmentId ? { enrollmentId } : {}),
+                        ...(initialStatus === EnrollmentStatus.Active
+                            ? { enrolledAt: new Date() }
+                            : {}),
+                    },
+                ],
+                { session }
+            );
+
+            enrollment = created[0];
+            historyFrom = EnrollmentStatus.Pending;
+        }
 
         // 8. Append-only status history inside the same transaction
         await EnrollmentStatusHistoryModel.create(
@@ -330,7 +398,7 @@ const createEnrollment = async ({
                     enrollmentId: enrollment._id,
                     userId,
                     batchId: enrollment.batchId as mongoose.Types.ObjectId,
-                    from: EnrollmentStatus.Pending,
+                    from: historyFrom,
                     to: initialStatus,
                     actorType: actor?.role ? 'admin' : 'system',
                     actorId: actor?.id ? new mongoose.Types.ObjectId(actor.id) : undefined,
@@ -361,7 +429,7 @@ const createEnrollment = async ({
         return {
             enrollment,
             batch,
-            isNew: true,
+            isNew: !reusable,
             initialStatus,
         };
     } catch (error) {
@@ -424,50 +492,8 @@ const initiateEnrollment = async (
             );
         }
 
-        // 2. Check for existing pending enrollment (idempotent - return existing)
-        const existingPending = await EnrollmentModel.findOne({
-            userId,
-            batchId,
-            status: { $in: [EnrollmentStatus.Pending, EnrollmentStatus.PaymentPending] },
-        })
-            .populate({ path: 'batchId', populate: { path: 'courseId', select: 'title slug brand' } })
-            .session(session)
-            .lean();
-
-        if (existingPending) {
-            // If the pending enrollment has a failed payment, treat as retry:
-            // mark the old row as PaymentFailed and create a fresh enrollment.
-            const failedPayment = await PaymentModel.findOne({
-                userId,
-                batchId,
-                status: Status.Failed,
-            }).session(session).lean();
-
-            // Bug fix: previously only `EnrollmentStatus.Pending` was checked,
-            // so a `PaymentPending` enrollment with a failed payment was silently
-            // returned as "isExisting: true" — which surfaced the
-            // "You already have an open enrollment" conflict error on the UI.
-            // Now both Pending and PaymentPending enrollments are retired when a
-            // failed payment exists, so a fresh retry enrollment can be created.
-            if (failedPayment && (
-                existingPending.status === EnrollmentStatus.Pending ||
-                existingPending.status === EnrollmentStatus.PaymentPending
-            )) {
-                await EnrollmentModel.findByIdAndUpdate(
-                    existingPending._id,
-                    { status: EnrollmentStatus.PaymentFailed },
-                    { session }
-                );
-            } else {
-                return {
-                    enrollment: existingPending,
-                    batch: existingPending.batchId as any,
-                    isExisting: true,
-                };
-            }
-        }
-
-        // 3. Check batch status
+        // 2. Validate the batch before touching any enrollment row: a retry must
+        //    obey the same window/status gate as a first attempt.
         const batch = await BatchModel.findById(batchId)
             .populate('courseId')
             .session(session)
@@ -477,16 +503,79 @@ const initiateEnrollment = async (
             throw new ApiError(StatusCodes.NOT_FOUND, 'Batch not found');
         }
 
-        const isEvergreen = (batch as any).isEvergreen === true || (batch as any).deliveryMode === 'recorded';
-        if (!isEvergreen && batch.status !== BatchStatus.Upcoming && batch.status !== BatchStatus.Running) {
-            throw new ApiError(StatusCodes.BAD_REQUEST, 'This batch is not accepting new enrollments');
-        }
+        assertBatchAcceptsEnrollment(batch);
 
-        const now = new Date();
-        if (!isEvergreen && batch.enrollmentEndDate && now > batch.enrollmentEndDate) {
-            throw new ApiError(StatusCodes.BAD_REQUEST, 'Enrollment period has ended for this batch');
-        }
+        // 3. Reuse the learner's existing attempt instead of inserting a new row.
+        //
+        //    A retry MUST NOT create a second Enrollment document for the same
+        //    (userId, batchId). Older production databases still carry the
+        //    original non-partial unique index on that pair (before it became a
+        //    partial index that ignores terminal rows), so any insert after a
+        //    failed/expired attempt fails with E11000 — which is exactly the
+        //    "You already have an open enrollment... finish the existing payment
+        //    attempt" error learners hit on their second payment try.
+        //
+        //    The payment row is keyed by enrollmentRef and records superseded
+        //    tran ids, so reusing the enrollment keeps full retry history while
+        //    the controller starts a fresh gateway session.
+        const existingRetryable = await findReusableEnrollment({ userId, batchId, session });
 
+        if (existingRetryable) {
+            const needsRevival =
+                existingRetryable.status === EnrollmentStatus.PaymentFailed ||
+                existingRetryable.status === EnrollmentStatus.Expired;
+
+            let retryEnrollment: any = existingRetryable;
+
+            if (needsRevival) {
+                // Guarded CAS: only revive the row we just read. A concurrent
+                // payment settlement that already moved it to Active wins.
+                const revived = await EnrollmentModel.findOneAndUpdate(
+                    { _id: existingRetryable._id, status: existingRetryable.status },
+                    {
+                        $set: {
+                            status: EnrollmentStatus.PaymentPending,
+                            statusChangeReason:
+                                'Learner retried checkout after a failed/expired attempt',
+                        },
+                    },
+                    { new: true, session }
+                );
+
+                if (!revived) {
+                    throw new ApiError(
+                        StatusCodes.CONFLICT,
+                        'Your enrollment changed while retrying. Please refresh and try again.'
+                    );
+                }
+
+                retryEnrollment = { ...existingRetryable, status: EnrollmentStatus.PaymentPending };
+
+                await EnrollmentStatusHistoryModel.create(
+                    [
+                        {
+                            enrollmentId: existingRetryable._id,
+                            userId,
+                            batchId: existingRetryable.batchId as mongoose.Types.ObjectId,
+                            from: existingRetryable.status,
+                            to: EnrollmentStatus.PaymentPending,
+                            actorType: 'system',
+                            reason: 'Learner retried checkout',
+                            source: 'POST /api/v1/enrollments',
+                        },
+                    ],
+                    { session }
+                );
+            }
+
+            await session.commitTransaction();
+
+            return {
+                enrollment: retryEnrollment,
+                batch,
+                isExisting: true,
+            };
+        }
 
         // 4. Create enrollment — PaymentPending, no enrollmentId until payment
         //    is verified. The controller initiates the SSLCommerz session and
@@ -632,17 +721,9 @@ const enrollWithManualPayment = async (
         // non-terminal row. Inserting a fresh enrollment therefore used to fail
         // with a raw E11000 ("userId already exists") and the learner could not
         // pay by manual channel for up to 48h. Reuse the open row instead.
-        let enrollment = await EnrollmentModel.findOne({
-            userId,
-            batchId,
-            status: {
-                $in: [
-                    EnrollmentStatus.PaymentPending,
-                    EnrollmentStatus.Pending,
-                    EnrollmentStatus.PaymentFailed,
-                ],
-            },
-        }).session(session);
+        // Failed/expired rows are revived too — they are still this learner's
+        // only row for the batch on legacy (strict index) databases.
+        let enrollment: any = await findReusableEnrollment({ userId, batchId, session });
 
         let batch: any;
         if (enrollment) {
@@ -655,6 +736,51 @@ const enrollWithManualPayment = async (
             }
             // Reusing a row must not skip the batch/window gate.
             assertBatchAcceptsEnrollment(batch);
+
+            // A previously failed/expired attempt is revived so the row reads
+            // "awaiting payment" while the new submission sits in review. The
+            // guarded update keeps a concurrent settlement from being undone.
+            if (
+                enrollment.status === EnrollmentStatus.PaymentFailed ||
+                enrollment.status === EnrollmentStatus.Expired
+            ) {
+                const from = enrollment.status;
+                const revived = await EnrollmentModel.findOneAndUpdate(
+                    { _id: enrollment._id, status: from },
+                    {
+                        $set: {
+                            status: EnrollmentStatus.PaymentPending,
+                            statusChangeReason: 'Learner retried checkout via manual payment',
+                        },
+                    },
+                    { new: true, session }
+                );
+
+                if (!revived) {
+                    throw new ApiError(
+                        StatusCodes.CONFLICT,
+                        'Your enrollment changed while submitting payment. Please refresh and try again.'
+                    );
+                }
+
+                await EnrollmentStatusHistoryModel.create(
+                    [
+                        {
+                            enrollmentId: enrollment._id,
+                            userId,
+                            batchId: enrollment.batchId as mongoose.Types.ObjectId,
+                            from,
+                            to: EnrollmentStatus.PaymentPending,
+                            actorType: 'system',
+                            reason: 'Learner retried checkout via manual payment',
+                            source: 'POST /api/v1/enrollments/manual',
+                        },
+                    ],
+                    { session }
+                );
+
+                enrollment = revived;
+            }
         } else {
             const created = await createEnrollment({
                 userId,
@@ -1130,20 +1256,76 @@ const transferEnrollment = async (
             { session }
         );
 
-        // Create new active enrollment in target batch
-        const newEnrollment = await EnrollmentModel.create(
-            [
+        // Reuse any unfinished attempt in the target batch instead of inserting
+        // a second (userId, batchId) row: legacy databases still enforce the
+        // original strict unique index, so a duplicate insert would fail.
+        const reusableTarget = await findReusableEnrollment({
+            userId: enrollment.userId,
+            batchId: newBatchId,
+            session,
+        });
+
+        if (!reusableTarget) {
+            const conflictingTarget = await EnrollmentModel.findOne({
+                userId: enrollment.userId,
+                batchId: newBatchId,
+            })
+                .select('status')
+                .session(session)
+                .lean();
+
+            if (conflictingTarget) {
+                throw new ApiError(
+                    StatusCodes.CONFLICT,
+                    `Student already has a ${conflictingTarget.status} enrollment in the target batch`
+                );
+            }
+        }
+
+        let newEnrollment: any;
+        let targetHistoryFrom = EnrollmentStatus.Pending;
+
+        if (reusableTarget) {
+            const revived = await EnrollmentModel.findOneAndUpdate(
+                { _id: reusableTarget._id, status: reusableTarget.status },
                 {
-                    userId: enrollment.userId,
-                    batchId: newBatchId,
-                    status: EnrollmentStatus.Active,
-                    accessType: enrollment.accessType || 'standard',
-                    enrolledAt: new Date(),
-                    transferredFromBatchId: enrollment.batchId,
+                    $set: {
+                        status: EnrollmentStatus.Active,
+                        accessType: enrollment.accessType || 'standard',
+                        enrolledAt: reusableTarget.enrolledAt || new Date(),
+                        transferredFromBatchId: enrollment.batchId,
+                        statusChangeReason: `Transferred in: ${reason}`,
+                    },
                 },
-            ],
-            { session }
-        );
+                { new: true, session }
+            );
+
+            if (!revived) {
+                throw new ApiError(
+                    StatusCodes.CONFLICT,
+                    'Target enrollment changed while transferring. Please retry.'
+                );
+            }
+
+            newEnrollment = revived;
+            targetHistoryFrom = reusableTarget.status;
+        } else {
+            // Create new active enrollment in target batch
+            const created = await EnrollmentModel.create(
+                [
+                    {
+                        userId: enrollment.userId,
+                        batchId: newBatchId,
+                        status: EnrollmentStatus.Active,
+                        accessType: enrollment.accessType || 'standard',
+                        enrolledAt: new Date(),
+                        transferredFromBatchId: enrollment.batchId,
+                    },
+                ],
+                { session }
+            );
+            newEnrollment = created[0];
+        }
 
         // Status history for both
         await EnrollmentStatusHistoryModel.create(
@@ -1160,10 +1342,10 @@ const transferEnrollment = async (
                     source: 'transferEnrollment',
                 },
                 {
-                    enrollmentId: newEnrollment[0]._id,
+                    enrollmentId: newEnrollment._id,
                     userId: enrollment.userId,
                     batchId: new mongoose.Types.ObjectId(newBatchId as unknown as string),
-                    from: EnrollmentStatus.Pending,
+                    from: targetHistoryFrom,
                     to: EnrollmentStatus.Active,
                     actorType: actor?.role ? 'admin' : 'system',
                     actorId: actor?.id ? new mongoose.Types.ObjectId(actor.id) : undefined,
@@ -1184,13 +1366,13 @@ const transferEnrollment = async (
 
         // Grant perks configured for the new batch enrollment
         await EnrollmentPerkService.grantPerksForEnrollment({
-            enrollmentId: newEnrollment[0]._id.toString(),
+            enrollmentId: newEnrollment._id.toString(),
             session,
             actor,
         });
 
         await session.commitTransaction();
-        return newEnrollment[0];
+        return newEnrollment;
     } catch (error) {
         await session.abortTransaction();
         throw error;

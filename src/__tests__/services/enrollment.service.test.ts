@@ -126,7 +126,7 @@ describe('EnrollmentService.initiateEnrollment', () => {
   it.each([
     EnrollmentStatus.PaymentFailed,
     EnrollmentStatus.Expired,
-  ])('starts a fresh enrollment instead of reusing a %s row', async (terminalStatus) => {
+  ])('reuses a %s row instead of inserting a duplicate enrollment', async (terminalStatus) => {
     const user = await createUser();
     const admin = await createAdmin();
     const course = await createCourse(admin._id);
@@ -135,7 +135,7 @@ describe('EnrollmentService.initiateEnrollment', () => {
       enrollmentEndDate: new Date(Date.now() + 86400000),
     });
 
-    const terminal = await createEnrollment(user._id, batch._id, {
+    const previousAttempt = await createEnrollment(user._id, batch._id, {
       status: terminalStatus,
     });
 
@@ -144,16 +144,23 @@ describe('EnrollmentService.initiateEnrollment', () => {
       batch._id.toString()
     );
 
-    expect(result.isExisting).toBe(false);
-    expect(result.enrollment._id.toString()).not.toBe(terminal._id.toString());
+    // Retry must never create a second row: legacy databases still carry the
+    // original strict (userId, batchId) unique index.
+    expect(result.isExisting).toBe(true);
+    expect(result.enrollment._id.toString()).toBe(previousAttempt._id.toString());
     expect(result.enrollment.status).toBe(EnrollmentStatus.PaymentPending);
 
-    // The terminal row stays for the retention job, but is never resurrected.
-    const oldRow = await EnrollmentModel.findById(terminal._id).lean();
-    expect(oldRow?.status).toBe(terminalStatus);
+    const revived = await EnrollmentModel.findById(previousAttempt._id).lean();
+    expect(revived?.status).toBe(EnrollmentStatus.PaymentPending);
+    expect(await EnrollmentModel.countDocuments({ userId: user._id, batchId: batch._id })).toBe(1);
+
+    const history = await EnrollmentStatusHistoryModel.find({
+      enrollmentId: previousAttempt._id,
+    }).lean();
+    expect(history.some((row) => row.to === EnrollmentStatus.PaymentPending)).toBe(true);
   });
 
-  it('replaces a legacy pending row whose payment already failed', async () => {
+  it('reuses a legacy pending row whose payment already failed', async () => {
     const user = await createUser();
     const admin = await createAdmin();
     const course = await createCourse(admin._id);
@@ -177,10 +184,82 @@ describe('EnrollmentService.initiateEnrollment', () => {
       batch._id.toString()
     );
 
-    expect(result.isExisting).toBe(false);
-    expect(result.enrollment._id.toString()).not.toBe(stale._id.toString());
-    const marked = await EnrollmentModel.findById(stale._id).lean();
-    expect(marked?.status).toBe(EnrollmentStatus.PaymentFailed);
+    expect(result.isExisting).toBe(true);
+    expect(result.enrollment._id.toString()).toBe(stale._id.toString());
+    expect(await EnrollmentModel.countDocuments({ userId: user._id, batchId: batch._id })).toBe(1);
+  });
+
+  it('does not duplicate when the database still has the legacy strict unique index', async () => {
+    // Reproduces production exactly: databases created before the partial index
+    // still have a non-partial unique index on (userId, batchId). A retry used
+    // to insert a new row and die with E11000 ("You already have an open
+    // enrollment..."). The retry path now reuses the existing row.
+    const collection = EnrollmentModel.collection;
+    const indexes = await collection.indexes();
+    const legacyIndex = indexes.find((index) => index.name === 'userId_1_batchId_1');
+
+    if (legacyIndex) {
+      await collection.dropIndex('userId_1_batchId_1');
+    }
+
+    await collection.createIndex(
+      { userId: 1, batchId: 1 },
+      { name: 'userId_1_batchId_1', unique: true }
+    );
+
+    try {
+      const user = await createUser();
+      const admin = await createAdmin();
+      const course = await createCourse(admin._id);
+      const batch = await createBatch(course._id, {
+        status: BatchStatus.Upcoming,
+        enrollmentEndDate: new Date(Date.now() + 86400000),
+      });
+
+      const failed = await createEnrollment(user._id, batch._id, {
+        status: EnrollmentStatus.PaymentFailed,
+      });
+      await createPayment(user._id, batch._id, {
+        enrollmentRef: failed._id,
+        enrollmentId: undefined,
+        status: Status.Failed,
+        method: 'SSLCommerz',
+      });
+
+      const result = await EnrollmentService.initiateEnrollment(
+        user._id.toString(),
+        batch._id.toString()
+      );
+
+      expect(result.isExisting).toBe(true);
+      expect(result.enrollment._id.toString()).toBe(failed._id.toString());
+      expect(await EnrollmentModel.countDocuments({ userId: user._id, batchId: batch._id })).toBe(1);
+    } finally {
+      // Restore the schema index for the remaining tests in this file.
+      try {
+        await collection.dropIndex('userId_1_batchId_1');
+      } catch {
+        // already gone
+      }
+      await collection.createIndex(
+        { userId: 1, batchId: 1 },
+        {
+          name: 'userId_1_batchId_1',
+          unique: true,
+          partialFilterExpression: {
+            status: {
+              $in: [
+                EnrollmentStatus.Pending,
+                EnrollmentStatus.PaymentPending,
+                EnrollmentStatus.Active,
+                EnrollmentStatus.Completed,
+                EnrollmentStatus.Suspended,
+              ],
+            },
+          },
+        }
+      );
+    }
   });
 });
 
@@ -907,6 +986,85 @@ describe('Fix 12: Admin and support tools', () => {
         }).lean();
         expect(remaining).not.toBeNull();
         expect(remaining?.status).toBe(EnrollmentStatus.Suspended);
+    });
+
+    it('transferEnrollment revives a failed attempt in the target batch', async () => {
+        const user = await createUser();
+        const admin = await createAdmin();
+        const course = await createCourse(admin._id);
+        const batch1 = await createBatch(course._id, {
+            enrollmentEndDate: new Date('2027-01-01'),
+            batchNumber: 1,
+        });
+        const batch2 = await createBatch(course._id, {
+            enrollmentEndDate: new Date('2027-02-01'),
+            batchNumber: 2,
+        });
+
+        const source = await EnrollmentService.initiateEnrollment(
+            user._id.toString(),
+            batch1._id.toString()
+        );
+        await EnrollmentService.transitionEnrollment(
+            source.enrollment._id.toString(),
+            EnrollmentStatus.PaymentPending,
+            EnrollmentStatus.Active,
+            { id: user._id.toString(), role: 'learner' },
+            'Payment confirmed'
+        );
+
+        // The learner already has a failed checkout attempt in the target batch.
+        const failedTarget = await createEnrollment(user._id, batch2._id, {
+            status: EnrollmentStatus.PaymentFailed,
+        });
+
+        const transferred = await EnrollmentService.transferEnrollment(
+            source.enrollment._id.toString(),
+            batch2._id.toString(),
+            'Schedule conflict',
+            { id: admin._id.toString(), role: 'admin' }
+        );
+
+        // The transfer attaches to the existing row: never a second document
+        // (legacy strict index would have rejected the insert).
+        expect(transferred._id.toString()).toBe(failedTarget._id.toString());
+        expect(transferred.status).toBe(EnrollmentStatus.Active);
+        expect(
+            await EnrollmentModel.countDocuments({ userId: user._id, batchId: batch2._id })
+        ).toBe(1);
+
+        const history = await EnrollmentStatusHistoryModel.findOne({
+            enrollmentId: failedTarget._id,
+            to: EnrollmentStatus.Active,
+        }).lean();
+        expect(history?.from).toBe(EnrollmentStatus.PaymentFailed);
+    });
+
+    it('createEnrollment revives a failed attempt instead of inserting a duplicate', async () => {
+        const user = await createUser();
+        const admin = await createAdmin();
+        const course = await createCourse(admin._id);
+        const batch = await createBatch(course._id, {
+            status: BatchStatus.Upcoming,
+            enrollmentEndDate: new Date(Date.now() + 86400000),
+        });
+
+        const failed = await createEnrollment(user._id, batch._id, {
+            status: EnrollmentStatus.PaymentFailed,
+        });
+
+        const result = await EnrollmentService.createEnrollment({
+            userId: user._id.toString(),
+            batchId: batch._id.toString(),
+            source: 'manual-payment',
+        });
+
+        expect(result.isNew).toBe(false);
+        expect(result.enrollment._id.toString()).toBe(failed._id.toString());
+        expect(result.enrollment.status).toBe(EnrollmentStatus.PaymentPending);
+        expect(
+            await EnrollmentModel.countDocuments({ userId: user._id, batchId: batch._id })
+        ).toBe(1);
     });
 
     it('deferEnrollment suspends and sets deferUntil', async () => {

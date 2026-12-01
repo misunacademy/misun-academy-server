@@ -294,6 +294,47 @@ describe('EnrollmentPerkService', () => {
             expect(enrollments).toHaveLength(1);
             expect(enrollments[0].grantedViaPerk).toBeFalsy();
         });
+        it('should revive a failed attempt in the target batch instead of inserting a duplicate', async () => {
+            const failedTarget = await createEnrollment(learner._id, batchB1._id, {
+                status: EnrollmentStatus.PaymentFailed,
+            });
+
+            await EnrollmentPerkService.createRule(
+                {
+                    courseId: courseA._id,
+                    batchId: batchA1._id,
+                    title: 'Failed attempt revival test',
+                    isActive: true,
+                    benefits: [
+                        {
+                            type: PerkBenefitType.FreeCourse,
+                            targetCourseId: courseB._id,
+                        },
+                    ],
+                },
+                adminUser._id.toString()
+            );
+
+            const sourceEnrollment = await createEnrollment(learner._id, batchA1._id, {
+                status: EnrollmentStatus.Active,
+                enrolledAt: new Date(),
+            });
+
+            const result = await EnrollmentPerkService.grantPerksForEnrollment({
+                enrollmentId: sourceEnrollment._id.toString(),
+            });
+
+            expect(result.grantedCount).toBe(1);
+
+            const enrollments = await EnrollmentModel.find({
+                userId: learner._id,
+                batchId: batchB1._id,
+            });
+            expect(enrollments).toHaveLength(1);
+            expect(enrollments[0]._id.toString()).toBe(failedTarget._id.toString());
+            expect(enrollments[0].status).toBe(EnrollmentStatus.Active);
+            expect(enrollments[0].grantedViaPerk).toBe(true);
+        });
     });
 
     describe('grantPerksForEnrollment - inactive rules & date ranges', () => {
