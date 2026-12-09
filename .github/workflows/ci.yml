@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, lint, test, audit, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Tests run against an in-memory MongoDB; every external service gets a
+    # dummy value. No real secrets in CI — tests must never call real
+    # payment, email or storage providers.
+    env:
+      NODE_ENV: test
+      MONGO_URI: mongodb://127.0.0.1:27017/ci-placeholder
+      SUPER_ADMIN_EMAIL: super@ci.test
+      SUPER_ADMIN_PASSWORD: ci-superadmin-pass
+      BETTER_AUTH_SECRET: ci-secret-ci-secret-ci-secret-ci-secret
+      BETTER_AUTH_URL: http://localhost:5000/api/v1/auth
+      GOOGLE_CLIENT_ID: ci
+      GOOGLE_CLIENT_SECRET: ci
+      SSL_STORE_ID: ci-store
+      SSL_STORE_PASSWORD: ci-store-pass
+      SSL_IS_LIVE: 'false'
+      SERVER_URL: http://localhost:5000
+      MA_FRONTEND_URL: http://localhost:3000
+      EP_FRONTEND_URL: http://localhost:3001
+      EMAIL_USER: ci@example.com
+      EMAIL_PASS: ci
+      EMAIL_HOST: 127.0.0.1
+      EMAIL_PORT: '2525'
+      CLOUDINARY_CLOUD_NAME: ci
+      CLOUDINARY_API_KEY: ci
+      CLOUDINARY_API_SECRET: ci
+      ADMIN_EMAIL: admin@ci.test
+      CRON_SECRET: ci-cron-secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Cache MongoDB test binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mongodb-binaries
+          key: mongodb-binaries-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+      - run: npm run build
+
+  docker:
+    name: Production image builds
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: production
+          push: false
+          tags: ma-server:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

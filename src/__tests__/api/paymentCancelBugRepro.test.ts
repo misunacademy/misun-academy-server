@@ -6,7 +6,7 @@
  * initiated.
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from '@jest/globals';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, jest } from '@jest/globals';
 import request from 'supertest';
 import type { Express } from 'express';
 import mongoose from 'mongoose';
@@ -20,6 +20,16 @@ import { PaymentService } from '../../modules/Payment/payment.service.js';
 import { recordGatewayPaymentAttempt } from '../../modules/Payment/payment.service.js';
 import { EnrollmentService } from '../../modules/Enrollment/enrollment.service.js';
 import { EnrollmentStatus, Status } from '../../types/common.js';
+import { paymentGatewayAdapter } from '../../services/paymentGatewayAdapter.js';
+
+// Never call the real SSLCommerz sandbox from tests: it needs real store
+// credentials (CI has none) and makes the suite depend on a third party.
+// The gateway's init response is stubbed with the documented success shape.
+jest.spyOn(paymentGatewayAdapter, 'initiate').mockImplementation(async (data: any) => ({
+    status: 'SUCCESS',
+    GatewayPageURL: `https://sandbox.sslcommerz.com/EasyCheckOut/test-${data?.tran_id ?? 'x'}`,
+    sessionkey: `session-${data?.tran_id ?? 'x'}`,
+}) as any);
 process.env.NODE_ENV = process.env.NODE_ENV || 'test';
 process.env.MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/test-placeholder';
 process.env.BETTER_AUTH_SECRET = process.env.BETTER_AUTH_SECRET || 'test-secret-test-secret-test-secret';

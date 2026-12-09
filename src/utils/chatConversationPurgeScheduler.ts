@@ -6,6 +6,7 @@
 
 import { purgeOldConversations } from '../modules/Chat/chat.service.js';
 import { logger } from '../config/logger.js';
+import { runScheduledJob, registerScheduler } from './jobLock.js';
 
 let purgeRunning = false;
 
@@ -28,13 +29,23 @@ export const purgeOldChatConversations = async (): Promise<{ deleted: number }> 
 };
 
 export const scheduleChatConversationPurge = () => {
+    const run = () => runScheduledJob('chat-conversation-purge', 30 * 60 * 1000, purgeOldChatConversations);
+
     // Run immediately on startup
-    purgeOldChatConversations().catch((error: any) => {
-        logger.error('Initial chat conversation purge failed:', error);
+    void run();
+
+    let current: NodeJS.Timeout | null = null;
+    let stopped = false;
+    registerScheduler({
+        stop: () => {
+            stopped = true;
+            if (current) clearTimeout(current);
+        },
     });
 
     // Schedule daily at 3 AM
     const scheduleNextRun = () => {
+        if (stopped) return;
         const now = new Date();
         const next3AM = new Date();
         next3AM.setHours(3, 0, 0, 0);
@@ -43,13 +54,11 @@ export const scheduleChatConversationPurge = () => {
             next3AM.setDate(next3AM.getDate() + 1);
         }
 
-        const msUntil3AM = next3AM.getTime() - now.getTime();
-
-        setTimeout(() => {
-            purgeOldChatConversations()
-                .catch((error: any) => logger.error('Scheduled chat conversation purge failed:', error));
+        current = setTimeout(() => {
+            void run();
             scheduleNextRun();
-        }, msUntil3AM);
+        }, next3AM.getTime() - now.getTime());
+        current.unref?.();
 
         logger.info(`Next chat conversation purge scheduled for ${next3AM.toLocaleString()}`);
     };

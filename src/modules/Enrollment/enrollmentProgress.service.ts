@@ -6,6 +6,7 @@ import { PaymentModel } from '../Payment/payment.model.js';
 import { ProgressStatus, EnrollmentStatus } from '../../types/common.js';
 import { StatusCodes } from 'http-status-codes';
 import ApiError from '../../errors/ApiError.js';
+import { CourseModel } from '../Course/course.model.js';
 
 export const initializeModuleProgress = async (enrollmentId: string) => {
     const enrollment = await EnrollmentModel.findById(enrollmentId).lean();
@@ -182,11 +183,16 @@ export const getEnrollmentDetails = async (
     // Instructors are scoped to batches they teach; admins/superadmins see all
     if (isStaff) {
         if (role === 'instructor') {
-            const instructors = (enrollment as any).batchId?.instructors || [];
-            const teachesBatch = instructors.some(
-                (i: any) => (i.userId || i).toString() === userId
-            );
-            if (!teachesBatch) {
+            // Same rule as every /instructor/* route: an instructor sees
+            // enrollments of courses assigned to them (Course.instructorId).
+            // The old check compared populated Instructor docs via toString()
+            // ("[object Object]"), so it never matched and always 404'd.
+            const courseRef = (enrollment as any).batchId?.courseId;
+            const courseId = courseRef?._id ?? courseRef;
+            const teachesCourse = courseId
+                ? await CourseModel.exists({ _id: courseId, instructorId: userId })
+                : null;
+            if (!teachesCourse) {
                 throw new ApiError(StatusCodes.NOT_FOUND, 'Enrollment not found');
             }
         }

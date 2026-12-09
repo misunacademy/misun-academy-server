@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import { stripHtml } from '../utils/stripHtml.js';
+
+// Plain text only — see utils/stripHtml.ts.
+const plainText = (max: number) => z.string().max(max).transform(stripHtml);
 
 const contentBlockSchema = z.object({
     type: z.enum(['text', 'image', 'text_image', 'audio', 'video']),
@@ -12,8 +16,8 @@ const contentBlockSchema = z.object({
 export const createQuizSchema = z.object({
     body: z.object({
         title: z.string().min(1).max(200),
-        description: z.string().optional(),
-        instructions: z.string().optional(),
+        description: plainText(2000).optional(),
+        instructions: plainText(10000).optional(),
         passingPercentage: z.number().min(0).max(100).default(50),
         timeLimit: z.number().positive().max(86400).optional(),
         shuffleQuestions: z.boolean().default(false),
@@ -29,8 +33,8 @@ export const createQuizSchema = z.object({
 export const updateQuizSchema = z.object({
     body: z.object({
         title: z.string().min(1).max(200).optional(),
-        description: z.string().optional(),
-        instructions: z.string().optional(),
+        description: plainText(2000).optional(),
+        instructions: plainText(10000).optional(),
         passingPercentage: z.number().min(0).max(100).optional(),
         timeLimit: z.number().positive().max(86400).optional().nullable(),
         shuffleQuestions: z.boolean().optional(),

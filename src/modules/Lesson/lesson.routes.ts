@@ -15,11 +15,13 @@ router.put('/modules/:moduleId/lessons/reorder', requireAdmin, validateRequest(r
 router.put('/lessons/:lessonId', requireAdmin, validateRequest(updateLessonSchema), LessonController.updateLesson);
 router.delete('/lessons/:lessonId', requireAdmin, LessonController.deleteLesson);
 
-// Get all lessons for a module (learner-authenticated)
-router.get('/modules/:moduleId/lessons', LessonController.getModuleLessons);
-
-// Get lesson by ID (learner-authenticated)
-router.get('/lessons/:lessonId', LessonController.getLessonById);
+// Full lesson documents (videoUrl / videoId / content) for the admin course
+// editor only. These used to be open to any signed-in user, and module IDs
+// are public via GET /courses/:id, so any free account could read every paid
+// lesson. Learners get lesson content through /content/* (enrollment-gated)
+// and /courses/:id/classroom; instructors through /instructor/* (scoped).
+router.get('/modules/:moduleId/lessons', requireAdmin, LessonController.getModuleLessons);
+router.get('/lessons/:lessonId', requireAdmin, LessonController.getLessonById);
 
 // Generate signed video URL — learner-authenticated (enrollment-checked in service)
 router.get('/lessons/:lessonId/signed-url', LessonController.generateSignedVideoUrl);

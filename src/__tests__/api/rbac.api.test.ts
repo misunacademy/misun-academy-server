@@ -181,6 +181,166 @@ describe('API-level RBAC & IDOR matrix', () => {
         });
     });
 
+    describe('System health — superadmin only', () => {
+        it('denies unauthenticated access (401)', async () => {
+            const res = await request(app).get('/api/v1/system-health');
+            expect(res.status).toBe(401);
+        });
+
+        it.each([
+            ['learner', () => learnerA],
+            ['employee', () => employee],
+            ['instructor', () => instructorA],
+            ['admin', () => admin],
+        ])('denies %s access (403)', async (_role, actor) => {
+            const res = await agentFor(actor().cookieHeader).get('/api/v1/system-health');
+            expect(res.status).toBe(403);
+        });
+
+        it('allows superadmin access and is not cached', async () => {
+            const res = await agentFor(superadmin.cookieHeader).get('/api/v1/system-health');
+            expect(res.status).toBe(200);
+            expect(res.headers['cache-control']).toBe('no-store');
+            expect(res.body?.data?.database?.state).toBe('connected');
+            expect(Array.isArray(res.body?.data?.jobs)).toBe(true);
+        });
+    });
+
+    describe('Bulk review — admins only', () => {
+        const body = { ids: ['TXN-none'], decision: 'approve' };
+
+        it('rejects anonymous requests (401)', async () => {
+            const res = await request(app).post('/api/v1/bulk-review/course-payments').set('Origin', TRUSTED_ORIGIN).send(body);
+            expect(res.status).toBe(401);
+        });
+
+        it.each([
+            ['learner', () => learnerA],
+            ['employee', () => employee],
+            ['instructor', () => instructorA],
+        ])('denies %s access (403)', async (_role, actor) => {
+            const res = await agentFor(actor().cookieHeader).post('/api/v1/bulk-review/course-payments', body);
+            expect(res.status).toBe(403);
+        });
+
+        it('reports unknown items as skipped for admins', async () => {
+            const res = await agentFor(admin.cookieHeader).post('/api/v1/bulk-review/course-payments', body);
+            expect(res.status).toBe(200);
+            expect(res.body?.data?.skipped).toEqual([{ id: 'TXN-none', reason: 'Not found' }]);
+        });
+
+        it('rejects unknown queues and oversized selections (400)', async () => {
+            const bad = await agentFor(admin.cookieHeader).post('/api/v1/bulk-review/users', body);
+            expect(bad.status).toBe(400);
+            const big = await agentFor(admin.cookieHeader).post('/api/v1/bulk-review/digital-orders', {
+                ids: Array.from({ length: 51 }, (_, i) => `id${i}`),
+                decision: 'approve',
+            });
+            expect(big.status).toBe(400);
+        });
+    });
+
+    describe('Funnel analytics — admins only', () => {
+        it('rejects anonymous requests (401)', async () => {
+            const res = await request(app).get('/api/v1/analytics/funnel');
+            expect(res.status).toBe(401);
+        });
+
+        it.each([
+            ['learner', () => learnerA],
+            ['employee', () => employee],
+            ['instructor', () => instructorA],
+        ])('denies %s access (403)', async (_role, actor) => {
+            const res = await agentFor(actor().cookieHeader).get('/api/v1/analytics/funnel');
+            expect(res.status).toBe(403);
+        });
+
+        it('returns the funnel and filter options to admins', async () => {
+            const res = await agentFor(admin.cookieHeader).get('/api/v1/analytics/funnel?from=2026-01-01&to=2026-01-31');
+            expect(res.status).toBe(200);
+            expect(res.headers['cache-control']).toBe('no-store');
+            expect(res.body?.data?.stages).toHaveLength(7);
+            expect(res.body?.data?.daily).toHaveLength(31);
+            const opts = await agentFor(superadmin.cookieHeader).get('/api/v1/analytics/funnel/options');
+            expect(opts.status).toBe(200);
+            expect(Array.isArray(opts.body?.data)).toBe(true);
+        });
+
+        it('rejects bad dates and ids (400)', async () => {
+            for (const qs of ['from=2026-13-45x', 'courseId=nope', 'from=2026-02-01&to=2026-01-01', 'from=2024-01-01&to=2026-01-01']) {
+                const res = await agentFor(admin.cookieHeader).get(`/api/v1/analytics/funnel?${qs}`);
+                expect(res.status).toBe(400);
+            }
+        });
+    });
+
+    describe('Site content CMS — public read, admin write', () => {
+        const cards = { section: 'featureCards', data: [{ icon: 'Wrench', title: 'Tools', description: 'Pro tools.' }] };
+
+        it('lets anyone read home content', async () => {
+            const res = await request(app).get('/api/v1/site-content/home');
+            expect(res.status).toBe(200);
+            expect(res.body?.data?.key).toBe('home');
+        });
+
+        it('rejects unknown pages (400)', async () => {
+            const res = await request(app).get('/api/v1/site-content/not-a-page');
+            expect(res.status).toBe(400);
+        });
+
+        it('denies unauthenticated writes (401)', async () => {
+            const res = await request(app).patch('/api/v1/site-content/home').set('Origin', TRUSTED_ORIGIN).send(cards);
+            expect(res.status).toBe(401);
+        });
+
+        it.each([
+            ['learner', () => learnerA],
+            ['employee', () => employee],
+            ['instructor', () => instructorA],
+        ])('denies %s writes (403)', async (_role, actor) => {
+            const res = await agentFor(actor().cookieHeader).patch('/api/v1/site-content/home', cards);
+            expect(res.status).toBe(403);
+        });
+
+        it('lets an admin save and reset a section', async () => {
+            const saved = await agentFor(admin.cookieHeader).patch('/api/v1/site-content/home', cards);
+            expect(saved.status).toBe(200);
+            expect(saved.body?.data?.sections?.featureCards?.[0]?.title).toBe('Tools');
+
+            const reset = await agentFor(admin.cookieHeader).patch('/api/v1/site-content/home', { section: 'featureCards', data: null });
+            expect(reset.status).toBe(200);
+            expect(reset.body?.data?.sections?.featureCards).toBeUndefined();
+        });
+
+        it('rejects invalid section data (400)', async () => {
+            const res = await agentFor(admin.cookieHeader).patch('/api/v1/site-content/home', {
+                section: 'featureCards',
+                data: [{ icon: 'Wrench', title: 'Tools', description: '' }],
+            });
+            expect(res.status).toBe(400);
+        });
+
+        it('rejects unknown sections (400)', async () => {
+            const res = await agentFor(admin.cookieHeader).patch('/api/v1/site-content/home', { section: 'footer', data: {} });
+            expect(res.status).toBe(400);
+        });
+
+        it('rejects a section that belongs to another content group (400)', async () => {
+            const res = await agentFor(admin.cookieHeader).patch('/api/v1/site-content/faq', { section: 'hero', data: null });
+            expect(res.status).toBe(400);
+        });
+
+        it('lets an admin save an FAQ list and anyone read it', async () => {
+            const saved = await agentFor(admin.cookieHeader).patch('/api/v1/site-content/faq', {
+                section: 'course',
+                data: [{ question: 'Q?', answer: 'A.' }],
+            });
+            expect(saved.status).toBe(200);
+            const read = await request(app).get('/api/v1/site-content/faq');
+            expect(read.body?.data?.sections?.course?.[0]?.question).toBe('Q?');
+        });
+    });
+
     describe('User management boundaries', () => {
         it('denies plain admin user deletion (403) — superadmin-only per spec', async () => {
             const res = await agentFor(admin.cookieHeader).delete(`/api/v1/admin/users/${learnerA.id}`);
@@ -289,6 +449,124 @@ describe('API-level RBAC & IDOR matrix', () => {
             const signInRes = await postWithRetry('/api/v1/auth/sign-in/email', { email, password });
             expect(signInRes.status).toBe(403);
             expect(JSON.stringify(signInRes.body)).toMatch(/suspend/i);
+        });
+    });
+
+    describe('Role/status changes apply without waiting for the session cookie cache', () => {
+        it('a demoted superadmin loses access on the next request', async () => {
+            const { invalidateUserState } = await import('../../middlewares/betterAuth.js');
+            const target = await seedApiUser('superadmin');
+            expect((await agentFor(target.cookieHeader).get('/api/v1/audit-logs')).status).toBe(200);
+
+            await UserModel.updateOne({ _id: target.id }, { $set: { role: 'learner' } });
+            invalidateUserState(target.id);
+
+            expect((await agentFor(target.cookieHeader).get('/api/v1/audit-logs')).status).toBe(403);
+        });
+
+        it('a user suspended after sign-in is blocked on the next request', async () => {
+            const { invalidateUserState } = await import('../../middlewares/betterAuth.js');
+            const target = await seedApiUser('superadmin');
+            expect((await agentFor(target.cookieHeader).get('/api/v1/audit-logs')).status).toBe(200);
+
+            await UserModel.updateOne({ _id: target.id }, { $set: { status: 'suspended' } });
+            invalidateUserState(target.id);
+
+            const res = await agentFor(target.cookieHeader).get('/api/v1/audit-logs');
+            expect(res.status).toBe(403);
+            expect(JSON.stringify(res.body)).toMatch(/suspend/i);
+        });
+    });
+
+    describe('Lesson documents are admin-only (paid content)', () => {
+        it('denies a signed-in learner the admin lesson list and lesson detail', async () => {
+            expect((await agentFor(learnerB.cookieHeader).get(`/api/v1/admin/lessons/modules/${moduleId}/lessons`)).status).toBe(403);
+            expect((await agentFor(learnerB.cookieHeader).get(`/api/v1/admin/lessons/lessons/${lessonId}`)).status).toBe(403);
+        });
+
+        it('still lets admins load lessons for the course editor', async () => {
+            const res = await agentFor(admin.cookieHeader).get(`/api/v1/admin/lessons/modules/${moduleId}/lessons`);
+            expect(res.status).toBe(200);
+        });
+    });
+
+    describe('Admins cannot modify admin/superadmin accounts', () => {
+        it('blocks an admin from changing a superadmin email (takeover via reset)', async () => {
+            const res = await agentFor(admin.cookieHeader).put(`/api/v1/admin/users/${superadmin.id}`, {
+                email: `takeover-${Date.now()}@evil.test`,
+            });
+            expect(res.status).toBe(403);
+            const after = await UserModel.findById(superadmin.id).lean();
+            expect(after?.email).not.toMatch(/evil\.test$/);
+        });
+
+        it('blocks an admin from suspending a superadmin or another admin', async () => {
+            expect((await agentFor(admin.cookieHeader).patch(`/api/v1/admin/users/${superadmin.id}/status`, { status: 'suspended' })).status).toBe(403);
+            // Target users don't need a session — create them directly so the
+            // suite stays under the shared sign-up rate limit.
+            const otherAdmin = await UserModel.create({
+                name: 'Other Admin', email: uniqueEmail('other-admin'), role: 'admin', emailVerified: true,
+            });
+            expect((await agentFor(admin.cookieHeader).patch(`/api/v1/admin/users/${otherAdmin._id}/status`, { status: 'suspended' })).status).toBe(403);
+        });
+
+        it('still lets an admin manage learners', async () => {
+            const target = await UserModel.create({
+                name: 'Target Learner', email: uniqueEmail('target'), role: 'learner', emailVerified: true,
+            });
+            const res = await agentFor(admin.cookieHeader).put(`/api/v1/admin/users/${target._id}`, { name: 'Renamed Learner' });
+            expect(res.status).toBe(200);
+        });
+    });
+
+    describe('Recordings are scoped to the instructor\'s assigned courses', () => {
+        const payload = (courseId: string, batchId: string) => ({
+            courseId,
+            batchId,
+            title: 'Session 1',
+            sessionDate: new Date().toISOString(),
+            videoSource: 'youtube',
+            videoId: 'abcdefghijk',
+        });
+
+        it('lets an instructor create a recording for an assigned course', async () => {
+            const res = await agentFor(instructorA.cookieHeader).post('/api/v1/recordings', payload(assignedCourseId, batchAId));
+            expect(res.status).toBe(201);
+        });
+
+        it('blocks an instructor from creating, editing or deleting another course\'s recording', async () => {
+            expect(
+                (await agentFor(instructorA.cookieHeader).post('/api/v1/recordings', payload(unassignedCourseId, unassignedBatchId))).status
+            ).toBe(403);
+
+            const created = await agentFor(admin.cookieHeader).post('/api/v1/recordings', payload(unassignedCourseId, unassignedBatchId));
+            expect(created.status).toBe(201);
+            const recordingId = created.body.data._id;
+
+            expect((await agentFor(instructorA.cookieHeader).put(`/api/v1/recordings/${recordingId}`, { title: 'hijacked' })).status).toBe(403);
+            expect((await agentFor(instructorA.cookieHeader).delete(`/api/v1/recordings/${recordingId}`)).status).toBe(403);
+            expect((await agentFor(instructorA.cookieHeader).get(`/api/v1/recordings/${recordingId}`)).status).toBe(403);
+        });
+
+        it('rejects a batch that belongs to a different course', async () => {
+            const res = await agentFor(instructorA.cookieHeader).post('/api/v1/recordings', payload(assignedCourseId, unassignedBatchId));
+            expect(res.status).toBe(400);
+        });
+    });
+
+    describe('Enrollment details: owner, assigned instructor or admin only', () => {
+        it('lets the learner who owns it and an admin read it', async () => {
+            expect((await agentFor(learnerA.cookieHeader).get(`/api/v1/enrollments/${enrollmentAId}`)).status).toBe(200);
+            expect((await agentFor(admin.cookieHeader).get(`/api/v1/enrollments/${enrollmentAId}`)).status).toBe(200);
+        });
+
+        it('lets the instructor assigned to the course read it (previously always 404)', async () => {
+            expect((await agentFor(instructorA.cookieHeader).get(`/api/v1/enrollments/${enrollmentAId}`)).status).toBe(200);
+        });
+
+        it('hides it from employees and other learners (learner PII)', async () => {
+            expect((await agentFor(employee.cookieHeader).get(`/api/v1/enrollments/${enrollmentAId}`)).status).toBe(404);
+            expect((await agentFor(learnerB.cookieHeader).get(`/api/v1/enrollments/${enrollmentAId}`)).status).toBe(404);
         });
     });
 });

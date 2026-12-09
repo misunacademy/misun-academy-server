@@ -68,8 +68,8 @@ const updateUser = catchAsync(async (req: Request, res: Response) => {
 const updateUserStatus = catchAsync(async (req: Request, res: Response) => {
     const { id } = req.params;
     const { status } = req.body;
-    const { id: actorId } = req.user as any;
-    const user = await AdminService.updateUserStatus(firstParam(id), status, actorId);
+    const { id: actorId, role: actorRole } = req.user as any;
+    const user = await AdminService.updateUserStatus(firstParam(id), status, { id: actorId, role: actorRole });
 
     sendResponse(res, {
         statusCode: StatusCodes.OK,

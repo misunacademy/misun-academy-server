@@ -112,7 +112,7 @@ const addLeaveRequest = catchAsync(async (req: Request, res: Response) => {
 /** GET /employee/admin/employees */
 const getAllEmployees = catchAsync(async (req: Request, res: Response) => {
     const result = await EmployeeService.getAllEmployees(
-        req.query as { page?: number; limit?: number; search?: string }
+        req.query as { page?: number; limit?: number; search?: string; status?: string }
     );
     sendResponse(res, {
         statusCode: StatusCodes.OK,

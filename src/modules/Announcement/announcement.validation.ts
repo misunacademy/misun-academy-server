@@ -1,5 +1,28 @@
 import { z } from 'zod';
 
+// Announcement links render as <a href> on every page and go out in
+// notification emails. Allow only http(s) URLs or same-site paths — never
+// javascript:/data: URLs or protocol-relative "//evil.com" / "/\\evil.com".
+const isSafeLink = (value: string): boolean => {
+  // eslint-disable-next-line no-control-regex -- rejecting control chars is the point
+  if (/[\\\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith('/')) return !value.startsWith('//');
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+const announcementLink = z
+  .string()
+  .trim()
+  .max(2048)
+  .refine(isSafeLink, { message: 'Link must be an http(s) URL or a path starting with /' })
+  .optional()
+  .or(z.literal(''));
+
 const withSaneWindow = <T extends z.ZodRawShape>(shape: T) =>
   z.object(shape).refine(
     (b: any) => {
@@ -9,6 +32,8 @@ const withSaneWindow = <T extends z.ZodRawShape>(shape: T) =>
     { message: 'expireAt must be after publishAt', path: ['expireAt'] }
   );
 
+export { isSafeLink };
+
 export const createAnnouncementSchema = z.object({
   body: withSaneWindow({
     title: z.string().trim().min(3).max(150),
@@ -16,7 +41,7 @@ export const createAnnouncementSchema = z.object({
     type: z.enum(['info', 'success', 'warning', 'critical']).optional(),
     audience: z.enum(['all', 'learner', 'instructor', 'employee', 'admin']).optional(),
     status: z.enum(['draft', 'published', 'scheduled', 'unpublished']).optional(),
-    link: z.string().trim().max(2048).optional().or(z.literal('')),
+    link: announcementLink,
     isDismissible: z.boolean().optional(),
     notifyByEmail: z.boolean().optional(),
     publishAt: z.string().datetime({ offset: true }).optional().or(z.literal('')),
@@ -32,7 +57,7 @@ export const updateAnnouncementSchema = z.object({
     type: z.enum(['info', 'success', 'warning', 'critical']).optional(),
     audience: z.enum(['all', 'learner', 'instructor', 'employee', 'admin']).optional(),
     status: z.enum(['draft', 'published', 'scheduled', 'expired', 'unpublished']).optional(),
-    link: z.string().trim().max(2048).optional().or(z.literal('')),
+    link: announcementLink,
     isDismissible: z.boolean().optional(),
     notifyByEmail: z.boolean().optional(),
     publishAt: z.string().datetime({ offset: true }).optional().or(z.literal('')),

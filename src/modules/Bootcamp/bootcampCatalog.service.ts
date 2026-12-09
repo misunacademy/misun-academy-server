@@ -23,6 +23,7 @@ import { normalizeVideoId } from '../../utils/video.utils.js';
 import { UserModel } from '../User/user.model.js';
 import { logger } from '../../config/logger.js';
 import { sendBootcampManualPaymentRejectedEmail } from '../../services/misunAcademyEmails.js';
+import { normalizeManualTxnId, assertManualTxnIdUnused } from '../../utils/manualTransactionId.js';
 
 const slugify = (value: string): string =>
     value
@@ -56,13 +57,21 @@ const toCard = (b: any) => ({
     status: b.status,
 });
 
+// Fields that must never reach the public storefront: `videos` holds the paid
+// recording links (only served by getMyBootcampVideos after a purchase check),
+// the rest are internal wiring.
+const stripPrivateBootcampFields = <T extends Record<string, any>>(bootcamp: T) => {
+    const { videos: _videos, recordedCourseId: _c, recordedBatchId: _b, certificateNote: _n, ...rest } = bootcamp;
+    return rest;
+};
+
 const getCurrentBootcamp = async () => {
     const current = await BootcampCatalogModel.findOne({
         status: { $in: [BootcampStatus.Upcoming, BootcampStatus.Live] },
     })
         .sort({ startDate: 1, createdAt: -1 })
         .lean();
-    return current;
+    return current ? stripPrivateBootcampFields(current as Record<string, any>) : current;
 };
 
 const getPastBootcamps = async () => {
@@ -100,11 +109,7 @@ const getBootcampBySlug = async (slug: string, userId?: string) => {
     // Bootcamps are fully separate from courses/batches — videos live on the
     // bootcamp itself and are only exposed to users with a paid purchase.
     const purchased = await hasPaidPurchase(userId, bootcamp._id);
-    delete bootcamp.recordedCourseId;
-    delete bootcamp.recordedBatchId;
-    delete bootcamp.certificateNote;
-    delete bootcamp.videos;
-    return { ...bootcamp, hasPurchased: purchased };
+    return { ...stripPrivateBootcampFields(bootcamp), hasPurchased: purchased };
 };
 
 const createBootcamp = async (
@@ -879,13 +884,10 @@ const submitPhonePeManualPurchase = async (
         throw new ApiError(StatusCodes.BAD_REQUEST, 'You have already purchased this bootcamp recording');
     }
 
-    const trimmedTxn = data.transactionId.trim();
-    const txExists = await BootcampPurchaseModel.findOne({
-        transactionId: trimmedTxn,
-    });
-    if (txExists) {
-        throw new ApiError(StatusCodes.CONFLICT, 'This Transaction ID has already been submitted');
-    }
+    // Normalized + checked across courses, bootcamps and digital products, so
+    // the same PhonePe payment (in any letter case) can't be reused.
+    const trimmedTxn = normalizeManualTxnId(data.transactionId);
+    await assertManualTxnIdUnused(trimmedTxn);
 
     const amount = bootcamp.recordedPriceINR || Math.round(bootcamp.recordedPrice * 0.75) || bootcamp.recordedPrice;
 

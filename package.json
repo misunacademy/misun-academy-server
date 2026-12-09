@@ -28,11 +28,13 @@
     "report:payment-enrollment-drift": "tsx src/scripts/reportPaymentEnrollmentDrift.ts",
     "migrate:enrollmentIdIndex": "tsx src/scripts/migrateEnrollmentIdIndex.ts",
     "migrate:enrollmentPerks": "tsx src/scripts/migrateEnrollmentPerks.ts",
+    "migrate:lessonData": "tsx src/scripts/migrateLessonDataConsistency.ts",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js --runInBand --forceExit",
     "repair:empty-quizzes": "tsx src/scripts/repairEmptyQuizzes.ts"
   },
   "overrides": {
-    "tar": "7.5.22"
+    "tar": "7.5.22",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -71,7 +73,7 @@
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
-    "engine.io": "^6.6.11",
+    "engine.io": "^6.6.13",
     "express": "^5.0.0",
     "express-rate-limit": "^7.5.0",
     "fast-copy": "^4.3.1",
@@ -88,7 +90,7 @@
     "pino-pretty": "^13.1.3",
     "proxy-addr": "^2.0.8",
     "qs": "^6.17.1",
-    "socket.io": "^4.8.3",
+    "socket.io": "^4.8.4",
     "socket.io-parser": "^4.2.7",
     "uuid": "^11.1.0",
     "zod": "^4.6.7"

@@ -1,5 +1,9 @@
 import mongoose from 'mongoose';
 import { AuditLogModel } from '../../models/auditLog.model.js';
+import { UserModel } from '../User/user.model.js';
+
+// Strict 24-hex check: mongoose's isValid() also accepts any 12-char string.
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 
 const MAX_LIMIT = 100;
 const DEFAULT_LIMIT = 20;
@@ -35,15 +39,39 @@ const getAuditLogs = async (query: Record<string, string>) => {
         if (to) (filter.createdAt as Record<string, Date>).$lte = to;
     }
 
-    const [items, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
         AuditLogModel.find(filter)
             .sort({ createdAt: -1 })
             .skip((page - 1) * limit)
             .limit(limit)
-            .populate('actor', 'name email role')
             .lean(),
         AuditLogModel.countDocuments(filter),
     ]);
+
+    // Resolve actors by hand instead of `.populate('actor')`. Rows written
+    // before recordAudit() dropped label actors still hold `actor: "system"`;
+    // populate casts every value to an ObjectId, so a single legacy row made
+    // the whole list fail with a 400 CastError and the page never loaded.
+    // Anything that isn't a real user id (or a since-deleted user) comes back
+    // as `actor: null`, which the admin UI shows as "system".
+    const actorIds = [
+        ...new Set(
+            rows
+                .map((r) => (r.actor == null ? '' : String(r.actor)))
+                .filter((id) => OBJECT_ID_RE.test(id))
+        ),
+    ];
+    const users = actorIds.length
+        ? await UserModel.find({ _id: { $in: actorIds } })
+              .select('name email role')
+              .lean()
+        : [];
+    const usersById = new Map(users.map((u) => [String(u._id), u]));
+
+    const items = rows.map((row) => ({
+        ...row,
+        actor: (row.actor != null && usersById.get(String(row.actor))) || null,
+    }));
 
     return {
         items,

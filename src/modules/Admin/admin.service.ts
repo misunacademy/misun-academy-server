@@ -11,6 +11,7 @@ import { ModuleProgressModel } from "../Progress/moduleProgress.model.js";
 import { BatchStatus, EnrollmentStatus, LessonProgressStatus, UserStatus } from "../../types/common.js";
 import { Role } from "../../types/role.js";
 import { getAuth } from "../../config/betterAuth.js";
+import { invalidateUserState } from "../../middlewares/betterAuth.js";
 import { recordAudit } from "../../models/auditLog.model.js";
 import { logger } from "../../config/logger.js";
 import mongoose from "mongoose";
@@ -294,6 +295,18 @@ const revokeUserSessions = async (userId: string) => {
     await db.collection('sessions').deleteMany({
         userId: { $in: [userId, objectId] },
     });
+    invalidateUserState(userId);
+};
+
+// Admins manage learners, instructors and employees. Accounts with admin
+// power (admin / superadmin) may only be changed by a superadmin: otherwise
+// an admin could rewrite a superadmin's email, trigger a password reset to
+// their own inbox and take the account over, or suspend the superadmin.
+const assertCanManageTarget = (targetRole: string | undefined, actorRole: string | undefined) => {
+    const targetIsPrivileged = targetRole === Role.ADMIN || targetRole === Role.SUPERADMIN;
+    if (targetIsPrivileged && actorRole !== Role.SUPERADMIN) {
+        throw new ApiError(StatusCodes.FORBIDDEN, 'Only superadmins can modify admin accounts');
+    }
 };
 
 const updateUser = async (id: string, updateData: Record<string, any>, actor?: string | Actor) => {
@@ -304,6 +317,8 @@ const updateUser = async (id: string, updateData: Record<string, any>, actor?: s
     if (!before) {
         throw new ApiError(StatusCodes.NOT_FOUND, 'User not found');
     }
+
+    assertCanManageTarget(before.role, actorRole);
 
     // Mass-assignment guard: only profile fields are editable here. `role`
     // needs superadmin + no self-edit; `status` has its own audited endpoint;
@@ -336,6 +351,12 @@ const updateUser = async (id: string, updateData: Record<string, any>, actor?: s
         throw new ApiError(StatusCodes.NOT_FOUND, 'User not found');
     }
 
+    if (update.role && before.role !== update.role) {
+        // Privileges changed: end existing sessions so the new role applies
+        // immediately instead of after the cookie cache expires.
+        await revokeUserSessions(id.toString());
+    }
+
     if (actorId && update.role && before.role !== update.role) {
         await recordAudit({
             actor: actorId,
@@ -349,15 +370,20 @@ const updateUser = async (id: string, updateData: Record<string, any>, actor?: s
     return user;
 };
 
-const updateUserStatus = async (id: string, status: string, actor?: string) => {
-    const actorId = typeof actor === 'string' ? actor : (actor as Actor | undefined)?.id;
+const updateUserStatus = async (id: string, status: string, actor?: string | Actor) => {
+    const actorId = typeof actor === 'string' ? actor : actor?.id;
+    const actorRole = typeof actor === 'string' ? undefined : actor?.role;
     // No self-suspend/self-delete: an admin locking their own account is an
     // org lockout with no one left to reverse it.
     if (actorId && id.toString() === actorId.toString() && status !== UserStatus.Active) {
         throw new ApiError(StatusCodes.FORBIDDEN, 'You cannot change your own status');
     }
 
-    const before = await UserModel.findById(id).select('status').lean();
+    const before = await UserModel.findById(id).select('status role').lean();
+    if (!before) {
+        throw new ApiError(StatusCodes.NOT_FOUND, 'User not found');
+    }
+    assertCanManageTarget(before.role, actorRole);
 
     const user = await UserModel.findByIdAndUpdate(
         id,
@@ -450,6 +476,7 @@ const deleteUser = async (id: string, actor?: string, deletionReason?: string) =
         await db.collection('sessions').deleteMany({
             userId: { $in: [id, new mongoose.Types.ObjectId(id)] },
         });
+        invalidateUserState(id);
     }
 
     // Transition active enrollments to Suspended so the user loses access

@@ -257,6 +257,14 @@ export const queueEmail = async (
             maxRetries: Number(env.EMAIL_MAX_RETRIES) || 3,
         });
     } catch (error) {
+        // The unique (eventType, eventId, to) index rejected a concurrent
+        // duplicate that slipped past the exists() check (two instances / two
+        // requests at once). That email is already queued — do NOT fall back
+        // to sending it directly, or the recipient gets it twice.
+        if ((error as { code?: number })?.code === 11000) {
+            logger.info(`ℹ️ Duplicate email skipped (unique index): ${options.eventType} ID: ${options.eventId}`);
+            return;
+        }
         logger.error(`Failed to queue email: ${error}`);
         // Fallback: Try to send immediately if DB fails
         try {

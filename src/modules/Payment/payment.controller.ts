@@ -220,15 +220,7 @@ export const sslCommerzWebhook = catchAsync(
       });
     }
 
-    const isValid = PaymentService.verifyWebhookSignature({
-      status: sslStatus,
-      val_id,
-      tran_id,
-      amount,
-      currency,
-      verify_key,
-      verify_sign,
-    });
+    const isValid = PaymentService.verifyWebhookSignature(req.body ?? {});
 
     if (!isValid) {
       Sentry.captureMessage('SSLCommerz webhook signature validation failed', {

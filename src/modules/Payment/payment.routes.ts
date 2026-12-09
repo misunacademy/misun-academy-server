@@ -12,7 +12,9 @@ const router = express.Router();
 const paymentWebhookLimiter = createRateLimiter({
     prefix: 'payment-webhook',
     windowMs: 60 * 1000,
-    max: 30,
+    // Shared across instances and keyed by the gateway's IP, so this is the
+    // total IPN rate we accept from SSLCommerz — keep headroom for peaks.
+    max: 300,
     message: 'Too many payment webhook requests, please try again later',
 });
 
@@ -33,7 +35,8 @@ router.get('/status', paymentStatusLimiter, PaymentController.checkPaymentStatus
 
 // Reconcile stale gateway payments + expire abandoned enrollments.
 // Vercel Cron (Bearer CRON_SECRET) or an admin can trigger it.
-router.all('/maintenance/run', allowCronSecret, PaymentController.runMaintenance);
+router.get('/maintenance/run', allowCronSecret, PaymentController.runMaintenance);
+router.post('/maintenance/run', allowCronSecret, PaymentController.runMaintenance);
 
 router.get(
     '/verify',

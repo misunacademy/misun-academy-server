@@ -5,6 +5,7 @@ import { UserModel } from '../User/user.model.js';
 import { EmployeeProfileModel, SalaryModel, LeaveRequestModel } from './employee.model.js';
 import { ISalary, ILeaveRequest } from './employee.interface.js';
 import { Role } from '../../types/role.js';
+import { UserStatus } from '../../types/common.js';
 import { logger } from '../../config/logger.js';
 import { sendEmployeeSalaryPaidEmail } from '../../services/misunAcademyEmails.js';
 import { escapeRegExp } from '../../utils/escapeRegExp.js';
@@ -114,12 +115,32 @@ const getMySalaries = async (
 
     const filter = { employeeId: new mongoose.Types.ObjectId(employeeId) };
 
-    const [salaries, total] = await Promise.all([
+    const [salaries, total, totals, latest] = await Promise.all([
         SalaryModel.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
         SalaryModel.countDocuments(filter),
+        // All-time figures for the stat cards. Computing them from the
+        // current page made "Total Paid · All time" change as you paginated.
+        SalaryModel.aggregate<{ _id: null; totalPaid: number; pendingCount: number }>([
+            { $match: filter },
+            {
+                $group: {
+                    _id: null,
+                    totalPaid: { $sum: { $cond: [{ $eq: ['$status', 'Paid'] }, { $ifNull: ['$totalAmount', 0] }, 0] } },
+                    pendingCount: { $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] } },
+                },
+            },
+        ]),
+        SalaryModel.findOne(filter).sort({ createdAt: -1 }).select('amount bonus').lean(),
     ]);
 
-    return { salaries, total, page, totalPages: Math.ceil(total / limit) };
+    const summary = {
+        totalPaid: totals[0]?.totalPaid ?? 0,
+        pendingCount: totals[0]?.pendingCount ?? 0,
+        latestGross: latest?.amount ?? 0,
+        latestBonus: latest?.bonus ?? 0,
+    };
+
+    return { salaries, total, page, totalPages: Math.ceil(total / limit), summary };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -173,7 +194,7 @@ const addLeaveRequest = async (
 // ─────────────────────────────────────────────────────────────────────────────
 
 const getAllEmployees = async (query: {
-    page?: number; limit?: number; search?: string;
+    page?: number; limit?: number; search?: string; status?: string;
 }) => {
     const page  = Math.max(1, Math.floor(Number(query.page  ?? 1) || 1));
     const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit ?? 10) || 10)));
@@ -183,6 +204,11 @@ const getAllEmployees = async (query: {
     if (query.search) {
         const re = new RegExp(escapeRegExp(query.search), 'i');
         filter.$or = [{ name: re }, { email: re }];
+    }
+    // Filter on the server: the admin list used to filter one page in the
+    // browser, so totals and pagination were wrong for any status filter.
+    if (query.status === UserStatus.Active || query.status === UserStatus.Suspended) {
+        filter.status = query.status;
     }
 
     const [users, total] = await Promise.all([
@@ -233,14 +259,36 @@ const getAllSalariesAdmin = async (query: {
         }
         filter.employeeId = new mongoose.Types.ObjectId(query.employeeId);
     }
+    // Summary ignores the status filter so the stat cards always show both
+    // Paid and Pending figures (the list itself caps at 100 rows per page).
+    const summaryFilter = { ...filter };
     if (query.status && ['Paid', 'Pending'].includes(query.status)) filter.status = query.status;
 
-    const [salaries, total] = await Promise.all([
+    const [salaries, total, totals] = await Promise.all([
         SalaryModel.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
         SalaryModel.countDocuments(filter),
+        SalaryModel.aggregate<{ _id: null; paidCount: number; pendingCount: number; totalPaid: number; totalBonusPaid: number }>([
+            { $match: summaryFilter },
+            {
+                $group: {
+                    _id: null,
+                    paidCount: { $sum: { $cond: [{ $eq: ['$status', 'Paid'] }, 1, 0] } },
+                    pendingCount: { $sum: { $cond: [{ $eq: ['$status', 'Pending'] }, 1, 0] } },
+                    totalPaid: { $sum: { $cond: [{ $eq: ['$status', 'Paid'] }, { $ifNull: ['$totalAmount', 0] }, 0] } },
+                    totalBonusPaid: { $sum: { $cond: [{ $eq: ['$status', 'Paid'] }, { $ifNull: ['$bonus', 0] }, 0] } },
+                },
+            },
+        ]),
     ]);
 
-    return { salaries, total, page, totalPages: Math.ceil(total / limit) };
+    const summary = {
+        paidCount: totals[0]?.paidCount ?? 0,
+        pendingCount: totals[0]?.pendingCount ?? 0,
+        totalPaid: totals[0]?.totalPaid ?? 0,
+        totalBonusPaid: totals[0]?.totalBonusPaid ?? 0,
+    };
+
+    return { salaries, total, page, totalPages: Math.ceil(total / limit), summary };
 };
 
 const addSalary = async (payload: Omit<ISalary, 'totalAmount'>) => {

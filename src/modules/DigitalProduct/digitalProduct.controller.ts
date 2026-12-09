@@ -126,7 +126,7 @@ export class DigitalProductController {
             (body.tran_id as string | undefined) ??
             (body.t as string | undefined);
         const gatewayStatus =
-            (query.status as string | undefined) ?? (body.status as string | undefined) ?? 'VALID';
+            (query.status as string | undefined) ?? (body.status as string | undefined);
         const valId =
             (query.val_id as string | undefined) ??
             (body.val_id as string | undefined) ??
@@ -145,10 +145,13 @@ export class DigitalProductController {
         }
 
         try {
+            // The HMAC key proves this redirect came from a URL we issued, so it
+            // may report failure/cancel; success still needs gateway validation.
             const order = await DigitalProductService.finalizeSSLCommerzPayment(
                 transactionId,
                 gatewayStatus,
-                valId
+                valId,
+                { trustedFailureReport: true }
             );
 
             const targetPath =
@@ -180,10 +183,12 @@ export class DigitalProductController {
             val_id?: string;
         };
 
+        // Public IPN: only a val_id confirmed by the SSLCommerz validation API
+        // can mark an order paid (enforced in the service).
         if (transactionId) {
             await DigitalProductService.finalizeSSLCommerzPayment(
                 transactionId,
-                gatewayStatus || 'VALID',
+                gatewayStatus,
                 valId
             );
         }

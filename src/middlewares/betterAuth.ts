@@ -5,6 +5,40 @@ import { Role } from '../types/role.js';
 import { UserStatus } from '../types/common.js';
 import { fromNodeHeaders } from 'better-auth/node';
 import { logger } from '../config/logger.js';
+import mongoose from 'mongoose';
+
+/*
+ * Better Auth's cookie cache (5 min, JWE) lets getSession() answer from the
+ * cookie alone, so a suspended or demoted user could keep their old status /
+ * role for up to 5 minutes. Re-read role + status from the users collection
+ * (one _id point read) with a short per-process cache, so changes apply within
+ * USER_STATE_TTL_MS. Admin actions call invalidateUserState() for this
+ * instance; other instances catch up within the TTL.
+ */
+const USER_STATE_TTL_MS = 15_000;
+type FreshUserState = { role?: Role; status?: UserStatus } | null;
+const userStateCache = new Map<string, { value: FreshUserState; expiresAt: number }>();
+
+export const invalidateUserState = (userId: string) => {
+  userStateCache.delete(String(userId));
+};
+
+const getFreshUserState = async (userId: string): Promise<FreshUserState | undefined> => {
+  const cached = userStateCache.get(userId);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+
+  const db = mongoose.connection.db;
+  if (!db || !mongoose.Types.ObjectId.isValid(userId)) return undefined;
+
+  const doc = await db
+    .collection('users')
+    .findOne({ _id: new mongoose.Types.ObjectId(userId) }, { projection: { role: 1, status: 1 } });
+  const value: FreshUserState = doc ? { role: doc.role as Role, status: doc.status as UserStatus } : null;
+
+  if (userStateCache.size > 10_000) userStateCache.clear();
+  userStateCache.set(userId, { value, expiresAt: Date.now() + USER_STATE_TTL_MS });
+  return value;
+};
 
 
 // Extend Express Request to include user data
@@ -53,8 +87,19 @@ export const requireAuth = async (
       });
     }
 
+    // Current role/status from the DB (falls back to the session copy only
+    // if the DB is unreachable). A deleted user row means no access.
+    const fresh = await getFreshUserState(session.user.id);
+    if (fresh === null) {
+      return res.status(StatusCodes.UNAUTHORIZED).json({
+        success: false,
+        message: 'Invalid or expired session.',
+        correlationId: req.correlationId,
+      });
+    }
+
     // Check if account is suspended or deleted
-    const status = (session.user as any).status || UserStatus.Active;
+    const status = fresh?.status || (session.user as any).status || UserStatus.Active;
     if (status === UserStatus.Suspended) {
       return res.status(StatusCodes.FORBIDDEN).json({
         success: false,
@@ -76,7 +121,7 @@ export const requireAuth = async (
       id: session.user.id,
       email: session.user.email,
       name: session.user.name,
-      role: (session.user as any).role || Role.LEARNER,
+      role: fresh?.role || (session.user as any).role || Role.LEARNER,
       status: status,
       emailVerified: session.user.emailVerified,
     };
@@ -165,13 +210,16 @@ export const optionalAuth = async (
       headers: fromNodeHeaders(req.headers as any),
     });
 
-    if (session && session.user) {
+    const fresh = session?.user ? await getFreshUserState(session.user.id) : undefined;
+    const freshStatus = fresh?.status || (session?.user as any)?.status || UserStatus.Active;
+    // A session whose user row no longer exists is treated as anonymous.
+    if (session && session.user && fresh !== null) {
       req.user = {
         id: session.user.id,
         email: session.user.email,
         name: session.user.name,
-        role: (session.user as any).role || Role.LEARNER,
-        status: (session.user as any).status || UserStatus.Active,
+        role: fresh?.role || (session.user as any).role || Role.LEARNER,
+        status: freshStatus,
         emailVerified: session.user.emailVerified,
       };
       req.session = session;

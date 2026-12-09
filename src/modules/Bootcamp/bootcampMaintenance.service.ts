@@ -37,8 +37,12 @@ export const expireAbandonedBootcampPurchases = async (
     const olderThanMinutes = resolveExpiryMinutes(options.olderThanMinutes);
     const limit = Math.min(options.limit ?? 100, MAX_BATCH_SIZE);
     const cutoff = new Date(Date.now() - olderThanMinutes * 60 * 1000);
+    // Only abandoned gateway checkouts expire. Manual (PhonePe) purchases are
+    // already paid and wait for an admin: expiring them rejected paying
+    // buyers whenever a review took longer than the expiry window.
     const candidates = await BootcampPurchaseModel.find({
         status: BootcampPurchaseStatus.Pending,
+        method: 'SSLCommerz',
         createdAt: { $lte: cutoff },
     })
         .select('_id transactionId')
@@ -57,6 +61,7 @@ export const expireAbandonedBootcampPurchases = async (
             {
                 _id: candidate._id,
                 status: BootcampPurchaseStatus.Pending,
+                method: 'SSLCommerz',
                 createdAt: { $lte: cutoff },
             },
             {

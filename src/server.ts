@@ -3,7 +3,8 @@ import app from './app.js';
 import env from './config/env.js';
 import { logger } from './config/logger.js';
 import { connectDB, disconnectDB } from './config/database.js';
-import { initializeEmailWorker } from './services/emailService.js';
+import { initializeEmailWorker, stopEmailWorker } from './services/emailService.js';
+import { stopAllSchedulers } from './utils/jobLock.js';
 import { scheduleEmployeeBirthdayReminders } from './utils/employeeBirthdayReminderScheduler.js';
 import { scheduleBatchTransitions } from './utils/batchScheduler.js';
 import { scheduleBatchReminders } from './utils/batchReminderScheduler.js';
@@ -58,8 +59,19 @@ async function startServer() {
     }
 }
 
+let shuttingDown = false;
+
 async function gracefulShutdown(signal: string) {
+    // A second signal (or an error during shutdown) must not restart the
+    // sequence and race the first one.
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.warn(`Received ${signal}, shutting down gracefully...`);
+
+    // Stop background work first so no new job/email batch starts while the
+    // HTTP server drains (in-flight jobs finish; their locks are leases).
+    stopAllSchedulers();
+    stopEmailWorker();
 
     const shutdownTimeout = setTimeout(() => {
         logger.error('Forced shutdown after timeout');

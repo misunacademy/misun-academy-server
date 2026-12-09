@@ -5,7 +5,8 @@ import { EnrollmentModel } from '../modules/Enrollment/enrollment.model.js';
 import { EnrollmentStatus } from '../types/common.js';
 import { UserModel } from '../modules/User/user.model.js';
 import { logger } from '../config/logger.js';
-import env from '../config/env.js';
+import { getTrustedFrontendUrls } from '../config/trustedOrigins.js';
+import { csrfProtection } from '../middlewares/csrfProtection.js';
 import ApiError from '../errors/ApiError.js';
 import { StatusCodes } from 'http-status-codes';
 
@@ -13,20 +14,17 @@ const router = Router();
 
 // Better Auth must remain mounted before app-level body parsers.
 // Parse JSON only for custom server action routes.
-router.use('/server', express.json(), express.urlencoded({ extended: true }));
+// These routes are mounted before the app-level csrfProtection and session
+// cookies are SameSite=None in production, so a plain cross-site <form> POST
+// (urlencoded, no preflight) could log a victim into an attacker account or
+// sign them out. Apply the same double-submit / trusted-Origin check here.
+router.use('/server', express.json(), express.urlencoded({ extended: true }), csrfProtection);
 
 // Redirect targets (callbackURL/redirectTo/errorCallbackURL/...) flow into
 // OAuth providers and post-login navigation. An attacker-supplied absolute
 // URL would leak auth codes / bounce victims to phishing. Allow same-app
 // relative paths and the configured frontend origins only.
-const TRUSTED_REDIRECT_ORIGINS = [
-    env.MA_FRONTEND_URL,
-    env.EP_FRONTEND_URL,
-    env.CLIENT_URL,
-    'http://localhost:3000',
-    'http://localhost:3001',
-]
-    .filter((s): s is string => Boolean(s))
+const TRUSTED_REDIRECT_ORIGINS = getTrustedFrontendUrls()
     .map((s) => {
         try {
             const u = new URL(s);
@@ -37,12 +35,24 @@ const TRUSTED_REDIRECT_ORIGINS = [
     })
     .filter((s): s is string => Boolean(s));
 
-const assertTrustedRedirect = (value: unknown, field: string): string | undefined => {
+export const assertTrustedRedirect = (value: unknown, field: string): string | undefined => {
     if (value === undefined || value === null || value === '') return undefined;
     if (typeof value !== 'string') {
         throw new ApiError(StatusCodes.BAD_REQUEST, `Invalid ${field}`);
     }
-    if (value.startsWith('/') && !value.startsWith('//')) return value;
+    // Browsers treat '\' as '/' and strip tabs/newlines, so '/\evil.com'
+    // would leave our origin. Reject those before the relative-path check.
+    // eslint-disable-next-line no-control-regex
+    if (/[\\\u0000-\u001f\u007f]/.test(value)) {
+        throw new ApiError(StatusCodes.BAD_REQUEST, `Invalid ${field}`);
+    }
+    if (value.startsWith('/') && !value.startsWith('//')) {
+        const probeOrigin = 'https://redirect-check.invalid';
+        if (new URL(value, probeOrigin).origin !== probeOrigin) {
+            throw new ApiError(StatusCodes.BAD_REQUEST, `Invalid ${field}`);
+        }
+        return value;
+    }
     try {
         const u = new URL(value);
         if (!['http:', 'https:'].includes(u.protocol)) {

@@ -106,4 +106,35 @@ describe('AuditLogService.getAuditLogs', () => {
         expect(result.items[0].action).toBe('second.action');
         expect(result.items[1].action).toBe('first.action');
     });
+    it('lists rows whose legacy actor is a label instead of failing the whole page', async () => {
+        const user = await createUser({ email: `audit-${uniq()}@example.com` });
+        await AuditLogModel.create({ actor: user._id, action: 'user.role_change', targetType: 'User' });
+        // Rows written before recordAudit() dropped label actors stored the
+        // raw string; insert one bypassing the schema, as the old code did.
+        await AuditLogModel.collection.insertOne({
+            actor: 'system',
+            action: 'enrollment.cron_expire',
+            targetType: 'Enrollment',
+            createdAt: new Date(),
+            updatedAt: new Date(),
+        } as never);
+
+        const result = await AuditLogService.getAuditLogs({});
+
+        expect(result.meta.total).toBe(2);
+        const legacy = result.items.find((r) => r.action === 'enrollment.cron_expire');
+        const real = result.items.find((r) => r.action === 'user.role_change');
+        expect(legacy?.actor).toBeNull();
+        expect(real?.actor).toMatchObject({ email: user.email });
+    });
+
+    it('returns a null actor for a deleted user', async () => {
+        const user = await createUser({ email: `audit-${uniq()}@example.com` });
+        await AuditLogModel.create({ actor: user._id, action: 'user.delete', targetType: 'User' });
+        await user.deleteOne();
+
+        const result = await AuditLogService.getAuditLogs({});
+
+        expect(result.items[0].actor).toBeNull();
+    });
 });

@@ -25,6 +25,10 @@ import { QuestionRoutes } from '../modules/Quiz/question.routes.js';
 import { AttemptRoutes } from '../modules/Quiz/attempt.routes.js';
 import { LeaderboardRoutes } from '../modules/Quiz/leaderboard.routes.js';
 import { AuditLogRoutes } from '../modules/AuditLog/auditLog.routes.js';
+import { SystemHealthRoutes } from '../modules/SystemHealth/systemHealth.routes.js';
+import { SiteContentRoutes } from '../modules/SiteContent/siteContent.routes.js';
+import { AnalyticsRoutes } from '../modules/Analytics/analytics.routes.js';
+import { BulkReviewRoutes } from '../modules/BulkReview/bulkReview.routes.js';
 import { BootcampRoutes } from '../modules/Bootcamp/bootcamp.routes.js';
 import { AnnouncementRoutes } from '../modules/Announcement/announcement.routes.js';
 import { RefundRoutes } from '../modules/Refund/refund.routes.js';
@@ -140,6 +144,22 @@ const moduleRoutes = [
     {
         path: '/audit-logs',
         route: AuditLogRoutes,
+    },
+    {
+        path: '/system-health',
+        route: SystemHealthRoutes,
+    },
+    {
+        path: '/site-content',
+        route: SiteContentRoutes,
+    },
+    {
+        path: '/analytics',
+        route: AnalyticsRoutes,
+    },
+    {
+        path: '/bulk-review',
+        route: BulkReviewRoutes,
     },
     {
         path: '/bootcamp',

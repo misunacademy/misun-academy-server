@@ -7,6 +7,8 @@ import config from '../../config/env.js';
 import { logger } from '../../config/logger.js';
 import cloudinary, { isCloudinaryConfigured } from '../../config/cloudinary.js';
 import { paymentGatewayAdapter } from '../../services/paymentGatewayAdapter.js';
+import { toSearchPattern } from '../../utils/escapeRegExp.js';
+import { normalizeManualTxnId, assertManualTxnIdUnused } from '../../utils/manualTransactionId.js';
 import { DigitalProductModel } from './digitalProduct.model.js';
 import { DigitalProductOrderModel } from './digitalProductOrder.model.js';
 import { IDigitalProduct } from './digitalProduct.interface.js';
@@ -31,7 +33,9 @@ const generateTransactionId = (): string => {
 };
 
 const getCallbackKey = (transactionId: string): string => {
-    const secret = config.SSL_STORE_PASSWORD || 'secret-digital-key';
+    // Never fall back to a hard-coded string: a known secret makes every
+    // callback key forgeable.
+    const secret = config.SSL_STORE_PASSWORD || config.BETTER_AUTH_SECRET;
     return crypto.createHmac('sha256', secret).update(transactionId).digest('hex').slice(0, 16);
 };
 
@@ -47,13 +51,14 @@ const buildOrdersFilter = (query: {
     if (query.paymentMethod) {
         filter.paymentMethod = query.paymentMethod;
     }
-    if (query.search) {
+    const search = toSearchPattern(query.search);
+    if (search) {
         filter.$or = [
-            { orderNumber: { $regex: query.search, $options: 'i' } },
-            { transactionId: { $regex: query.search, $options: 'i' } },
-            { 'customer.name': { $regex: query.search, $options: 'i' } },
-            { 'customer.email': { $regex: query.search, $options: 'i' } },
-            { 'customer.phone': { $regex: query.search, $options: 'i' } },
+            { orderNumber: { $regex: search, $options: 'i' } },
+            { transactionId: { $regex: search, $options: 'i' } },
+            { 'customer.name': { $regex: search, $options: 'i' } },
+            { 'customer.email': { $regex: search, $options: 'i' } },
+            { 'customer.phone': { $regex: search, $options: 'i' } },
         ];
     }
     return filter;
@@ -87,11 +92,13 @@ export class DigitalProductService {
         search?: string;
     }) {
         const searchFilter: FilterQuery<IDigitalProduct> = { isPublished: true };
-        if (query.search) {
+        // Public endpoint: never feed raw input to $regex (ReDoS / regex injection).
+        const search = toSearchPattern(query.search);
+        if (search) {
             searchFilter.$or = [
-                { title: { $regex: query.search, $options: 'i' } },
-                { tagline: { $regex: query.search, $options: 'i' } },
-                { software: { $regex: query.search, $options: 'i' } },
+                { title: { $regex: search, $options: 'i' } },
+                { tagline: { $regex: search, $options: 'i' } },
+                { software: { $regex: search, $options: 'i' } },
             ];
         }
 
@@ -154,11 +161,12 @@ export class DigitalProductService {
         limit?: number;
     }) {
         const filter: FilterQuery<IDigitalProduct> = {};
-        if (query.search) {
+        const search = toSearchPattern(query.search);
+        if (search) {
             filter.$or = [
-                { title: { $regex: query.search, $options: 'i' } },
-                { slug: { $regex: query.search, $options: 'i' } },
-                { tagline: { $regex: query.search, $options: 'i' } },
+                { title: { $regex: search, $options: 'i' } },
+                { slug: { $regex: search, $options: 'i' } },
+                { tagline: { $regex: search, $options: 'i' } },
             ];
         }
         if (query.software) {
@@ -518,17 +526,9 @@ export class DigitalProductService {
         const orderNumber = generateOrderNumber();
         const downloadToken = crypto.randomBytes(24).toString('hex');
 
-        // Check for duplicate pending transaction ID
-        const existingTx = await DigitalProductOrderModel.findOne({
-            transactionId: paymentData.transactionId.trim(),
-            status: { $ne: 'rejected' },
-        });
-        if (existingTx) {
-            throw new ApiError(
-                StatusCodes.CONFLICT,
-                'This PhonePe Transaction ID has already been submitted'
-            );
-        }
+        // Normalized + checked across courses, bootcamps and digital products.
+        const manualTxnId = normalizeManualTxnId(paymentData.transactionId);
+        await assertManualTxnIdUnused(manualTxnId);
 
         const order = await DigitalProductOrderModel.create({
             orderNumber,
@@ -548,7 +548,7 @@ export class DigitalProductService {
             paymentMethod: 'PhonePe_Manual',
             currency: 'INR',
             amount,
-            transactionId: paymentData.transactionId.trim(),
+            transactionId: manualTxnId,
             senderNumber: paymentData.senderPhonePe.trim(),
             status: 'pending',
             downloadToken,
@@ -693,12 +693,24 @@ export class DigitalProductService {
     }
 
     /**
-     * Finalize SSLCommerz payment callback/webhook
+     * Finalize an SSLCommerz callback/webhook for a digital product order.
+     *
+     * Nothing the caller sends is trusted as proof of payment: an order only
+     * becomes `paid` after the SSLCommerz validation API confirms `val_id` AND
+     * the validated tran_id / amount / currency match this order. The IPN
+     * endpoint is public and the browser can replay redirect URLs, so a bare
+     * `{ tran_id, status: 'VALID' }` (or any made-up val_id) must not unlock
+     * downloads.
+     *
+     * Failure/cancel reports without a val_id only move `pending → rejected`
+     * when the caller proved knowledge of the HMAC callback key
+     * (`trustedFailureReport`), so an anonymous POST can't kill a live order.
      */
     static async finalizeSSLCommerzPayment(
         transactionId: string,
-        gatewayStatus: string,
-        valId?: string
+        gatewayStatus: string | undefined,
+        valId?: string,
+        options: { trustedFailureReport?: boolean } = {}
     ): Promise<IDigitalProductOrder | null> {
         const order = await DigitalProductOrderModel.findOne({ transactionId });
         if (!order) {
@@ -710,47 +722,125 @@ export class DigitalProductService {
             return order;
         }
 
-        const isSuccess = valId || gatewayStatus.toUpperCase() === 'VALID';
+        const normalizedStatus = String(gatewayStatus ?? '').trim().toLowerCase();
+        const isFailureReport = ['failed', 'fail', 'cancel', 'cancelled', 'canceled'].includes(
+            normalizedStatus
+        );
 
-        if (isSuccess) {
-            order.status = 'paid';
-            if (valId) order.valId = valId;
-            order.gatewayResponse = {
-                ...order.gatewayResponse,
-                valId,
-                status: 'paid',
-                paidAt: new Date(),
-            };
-            await order.save();
-
-            // Increment sales count
-            await DigitalProductModel.findByIdAndUpdate(order.product, {
-                $inc: { salesCount: 1 },
-            });
-
-            // Trigger download links email
-            const product = await DigitalProductModel.findById(order.product).lean();
-            if (product) {
-                try {
-                    await sendDigitalProductPurchasedEmail({
-                        email: order.customer.email,
-                        name: order.customer.name,
-                        productTitle: product.title,
-                        orderNumber: order.orderNumber,
-                        scriptDownloadUrl: `${config.SERVER_URL}/api/v1/digital-products/download/${order.downloadToken}/script`,
-                        guideDownloadUrl: `${config.SERVER_URL}/api/v1/digital-products/download/${order.downloadToken}/guide`,
-                    });
-                } catch (err) {
-                    logger.warn({ err }, 'Failed to send digital product purchase email');
-                }
+        if (!valId) {
+            if (isFailureReport && options.trustedFailureReport) {
+                return DigitalProductService.markOrderRejected(
+                    transactionId,
+                    `SSLCommerz payment ${normalizedStatus}`
+                );
             }
-        } else {
-            order.status = 'rejected';
-            order.adminNote = `SSLCommerz payment failed: ${gatewayStatus}`;
-            await order.save();
+            logger.warn(
+                { transactionId, gatewayStatus },
+                'Digital product callback without val_id ignored (no gateway proof)'
+            );
+            return order;
         }
 
-        return order;
+        // Network I/O happens outside any DB write; the paid transition below
+        // is a conditional update so concurrent webhook + redirect only fire
+        // the side effects once.
+        let validation: Record<string, any>;
+        try {
+            validation = await paymentGatewayAdapter.validate(valId);
+        } catch (err) {
+            logger.error({ err, transactionId }, 'SSLCommerz validation API call failed');
+            return order;
+        }
+
+        const validationStatus = String(validation?.status ?? '').toUpperCase();
+        if (validationStatus !== 'VALID' && validationStatus !== 'VALIDATED') {
+            logger.warn(
+                { transactionId, valId, validationStatus },
+                'SSLCommerz validation returned non-VALID status for digital product order'
+            );
+            if (validationStatus === 'FAILED' || validationStatus === 'CANCELLED') {
+                return DigitalProductService.markOrderRejected(
+                    transactionId,
+                    `SSLCommerz validation: ${validationStatus}`
+                );
+            }
+            return order;
+        }
+
+        if (
+            String(validation.tran_id) !== String(order.transactionId) ||
+            String(validation.currency ?? '').toUpperCase() !== String(order.currency).toUpperCase() ||
+            Number(validation.amount) !== Number(order.amount)
+        ) {
+            logger.error(
+                {
+                    event: 'digital_product.payment_mismatch',
+                    transactionId,
+                    expected: { amount: order.amount, currency: order.currency },
+                    received: {
+                        tran_id: validation.tran_id,
+                        amount: validation.amount,
+                        currency: validation.currency,
+                    },
+                },
+                'SSLCommerz validation data does not match digital product order'
+            );
+            return order;
+        }
+
+        const paidOrder = await DigitalProductOrderModel.findOneAndUpdate(
+            { _id: order._id, status: { $ne: 'paid' } },
+            {
+                $set: {
+                    status: 'paid',
+                    valId,
+                    gatewayResponse: {
+                        ...(order.gatewayResponse ?? {}),
+                        valId,
+                        status: 'paid',
+                        paidAt: new Date(),
+                    },
+                },
+            },
+            { new: true }
+        );
+
+        if (!paidOrder) {
+            // Another finalizer won the race — return the current state.
+            return DigitalProductOrderModel.findById(order._id);
+        }
+
+        await DigitalProductModel.findByIdAndUpdate(paidOrder.product, {
+            $inc: { salesCount: 1 },
+        });
+
+        const product = await DigitalProductModel.findById(paidOrder.product).lean();
+        if (product) {
+            try {
+                await sendDigitalProductPurchasedEmail({
+                    email: paidOrder.customer.email,
+                    name: paidOrder.customer.name,
+                    productTitle: product.title,
+                    orderNumber: paidOrder.orderNumber,
+                    scriptDownloadUrl: `${config.SERVER_URL}/api/v1/digital-products/download/${paidOrder.downloadToken}/script`,
+                    guideDownloadUrl: `${config.SERVER_URL}/api/v1/digital-products/download/${paidOrder.downloadToken}/guide`,
+                });
+            } catch (err) {
+                logger.warn({ err }, 'Failed to send digital product purchase email');
+            }
+        }
+
+        return paidOrder;
+    }
+
+    /** Conditionally move a pending order to rejected (never touches paid). */
+    private static async markOrderRejected(transactionId: string, note: string) {
+        const updated = await DigitalProductOrderModel.findOneAndUpdate(
+            { transactionId, status: 'pending' },
+            { $set: { status: 'rejected', adminNote: note } },
+            { new: true }
+        );
+        return updated ?? DigitalProductOrderModel.findOne({ transactionId });
     }
 
     // --- Admin Orders Review ---

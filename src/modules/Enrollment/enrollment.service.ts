@@ -21,6 +21,7 @@ import { queueEmail } from '../../services/emailService.js';
 import { CourseBrand, deriveCourseBrand } from '../../utils/courseBrand.js';
 import { recordAudit } from '../../models/auditLog.model.js';
 import { EnrollmentPerkService } from '../EnrollmentPerk/enrollmentPerk.service.js';
+import { normalizeManualTxnId, assertManualTxnIdUnused } from '../../utils/manualTransactionId.js';
 import {
     initializeModuleProgress,
     getUserEnrollments,
@@ -691,20 +692,12 @@ const enrollWithManualPayment = async (
 ) => {
     // Normalize identifiers: UTRs are case/whitespace-insensitive on the
     // provider side — without this, "abc 123" vs "ABC123" bypasses dedupe.
-    const submittedUtr = paymentData.transactionId.replace(/\s+/g, '').toUpperCase();
+    const submittedUtr = normalizeManualTxnId(paymentData.transactionId);
     const senderNumber = paymentData.senderNumber.replace(/[\s-]+/g, '');
 
-    // Duplicate UTR check (must happen before creating enrollment, outside txn)
-    const duplicateUtrPayment = await PaymentModel.findOne({
-        'gatewayResponse.phonePeTransactionId': submittedUtr,
-    }).lean();
-
-    if (duplicateUtrPayment) {
-        throw new ApiError(
-            StatusCodes.CONFLICT,
-            'This transaction ID has already been submitted. Please use your original submission or contact support.'
-        );
-    }
+    // Duplicate UTR check (must happen before creating enrollment, outside txn).
+    // Also covers IDs already used for bootcamp / digital product purchases.
+    await assertManualTxnIdUnused(submittedUtr);
 
     const session = await mongoose.startSession();
 

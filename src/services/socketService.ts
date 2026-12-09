@@ -2,7 +2,7 @@ import { Server as HTTPServer } from 'http';
 import { Server, Socket } from 'socket.io';
 import { fromNodeHeaders } from 'better-auth/node';
 import { getAuth } from '../config/betterAuth.js';
-import env from '../config/env.js';
+import { getTrustedFrontendUrls } from '../config/trustedOrigins.js';
 import { UserStatus } from '../types/common.js';
 
 const eventRateLimit = new Map<string, { count: number; resetAt: number }>();
@@ -26,14 +26,13 @@ let io: Server | null = null;
 export const initializeSocketIO = (httpServer: HTTPServer) => {
   if (io) return io;
 
-  const allowedOrigins = [
-    env.MA_FRONTEND_URL,
-    env.EP_FRONTEND_URL,
-    env.CLIENT_URL,
-    'http://localhost:3000',
-    'http://localhost:3001',
-  ].filter(Boolean) as string[];
+  const allowedOrigins = getTrustedFrontendUrls();
 
+  // Deployment assumption: ONE API container (Docker/VPS). Rooms and emits
+  // live in this process's memory. Before running more than one instance, add
+  // a shared adapter (e.g. @socket.io/mongo-adapter) and sticky sessions at
+  // the reverse proxy (the client falls back to long-polling) — otherwise
+  // notifications emitted on one instance never reach users on another.
   io = new Server(httpServer, {
     cors: {
       origin: allowedOrigins,

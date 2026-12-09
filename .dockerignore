@@ -1,9 +1,16 @@
+# Keep secrets, local artifacts and VCS data out of the build context.
+.git
+.github
 node_modules
+dist
+coverage
+.turbo
+.vercel
+graphify-out
+*.tsbuildinfo
 npm-debug.log
 Dockerfile
 .dockerignore
-.git
-.gitignore
 .env
-dist
-.next
+.env.*
+!.env.example

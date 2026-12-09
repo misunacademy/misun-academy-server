@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import env from '../config/env.js';
+import { getTrustedFrontendUrls } from '../config/trustedOrigins.js';
 
 const COOKIE_NAME = 'XSRF-TOKEN';
 const TOKEN_LENGTH = 32;
@@ -10,11 +11,33 @@ function generateToken(): string {
 }
 
 function getSharedDomain(hostname: string): string | undefined {
+  // Prefer the explicitly configured auth cookie domain (same one Better Auth
+  // uses for cross-subdomain cookies). Guessing "last two labels" is wrong for
+  // multi-part public suffixes like .com.bd, where it would target the suffix.
+  const configured = env.AUTH_COOKIE_DOMAIN?.trim();
+  if (configured) {
+    const bare = configured.replace(/^\./, '').toLowerCase();
+    const host = hostname.toLowerCase();
+    if (host === bare || host.endsWith(`.${bare}`)) return `.${bare}`;
+  }
+  return guessSharedDomain(hostname);
+}
+
+const MULTIPART_SLDS = new Set(['com', 'co', 'org', 'net', 'ac', 'edu', 'gov']);
+
+function guessSharedDomain(hostname: string): string | undefined {
   const parts = hostname.split('.');
   // IP / localhost / single-label hosts can't share cookies — no domain attr.
   if (parts.length < 2 || parts.some((p) => p === '')) return undefined;
   // Skip raw IPs (v4) — a domain attribute would be rejected by browsers.
   if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return undefined;
+  // Multi-part public suffix (api.example.com.bd → .example.com.bd, never
+  // .com.bd, which browsers reject and which would target every .com.bd site).
+  const tld = parts[parts.length - 1];
+  const sld = parts[parts.length - 2];
+  if (tld.length === 2 && MULTIPART_SLDS.has(sld)) {
+    return parts.length >= 3 ? '.' + parts.slice(-3).join('.') : undefined;
+  }
   // Two-label apex (example.com) is already shareable as-is.
   if (parts.length === 2) return '.' + hostname;
   // Three+ labels: share the registrable parent (last two labels), NOT three.
@@ -23,13 +46,7 @@ function getSharedDomain(hostname: string): string | undefined {
 }
 
 const getTrustedOrigins = (): string[] => {
-  return [
-    env.MA_FRONTEND_URL,
-    env.EP_FRONTEND_URL,
-    env.CLIENT_URL,
-    'http://localhost:3000',
-    'http://localhost:3001',
-  ].filter((s): s is string => Boolean(s));
+  return getTrustedFrontendUrls();
 };
 
 function isTrustedOrigin(origin: string): boolean {
@@ -39,6 +56,8 @@ function isTrustedOrigin(origin: string): boolean {
     return origin === normalized || origin.startsWith(normalized + '/');
   });
 }
+
+export { getSharedDomain };
 
 function setCsrfCookie(req: Request, res: Response): void {
   if (req.cookies?.[COOKIE_NAME]) return;

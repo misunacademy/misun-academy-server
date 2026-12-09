@@ -8,6 +8,7 @@ import { EnrollmentModel } from '../modules/Enrollment/enrollment.model.js';
 import { BatchStatus, EnrollmentStatus } from '../types/common.js';
 import { sendCourseBatchStartReminderEmail } from '../services/courseEmailRouter.js';
 import { logger } from '../config/logger.js';
+import { runScheduledJob, registerScheduler } from './jobLock.js';
 
 /**
  * Send batch start reminders to enrolled students
@@ -117,13 +118,25 @@ export const sendBatchStartReminders = async () => {
  * Schedule batch start reminders (runs daily at 9 AM)
  */
 export const scheduleBatchReminders = () => {
+    // One instance at a time across the fleet; emails are also deduped by
+    // eventId, so a re-run on another day boundary can't double-send.
+    const run = () => runScheduledJob('batch-start-reminders', 30 * 60 * 1000, sendBatchStartReminders);
+
     // Run immediately on startup
-    sendBatchStartReminders().catch(error => 
-        logger.error('Initial batch reminder check failed:', error)
-    );
+    void run();
+
+    let current: NodeJS.Timeout | null = null;
+    let stopped = false;
+    registerScheduler({
+        stop: () => {
+            stopped = true;
+            if (current) clearTimeout(current);
+        },
+    });
 
     // Calculate time until next 9 AM
     const scheduleNextRun = () => {
+        if (stopped) return;
         const now = new Date();
         const next9AM = new Date();
         next9AM.setHours(9, 0, 0, 0);
@@ -133,15 +146,11 @@ export const scheduleBatchReminders = () => {
             next9AM.setDate(next9AM.getDate() + 1);
         }
 
-        const msUntil9AM = next9AM.getTime() - now.getTime();
-
-        setTimeout(() => {
-            sendBatchStartReminders().catch(error => 
-                logger.error('Scheduled batch reminder check failed:', error)
-            );
-            // Schedule next run (24 hours later)
+        current = setTimeout(() => {
+            void run();
             scheduleNextRun();
-        }, msUntil9AM);
+        }, next9AM.getTime() - now.getTime());
+        current.unref?.();
 
         logger.info(`Next batch reminder check scheduled for ${next9AM.toLocaleString()}`);
     };

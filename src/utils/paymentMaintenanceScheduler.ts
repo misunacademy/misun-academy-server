@@ -8,18 +8,16 @@
 
 import { runPaymentMaintenance } from '../modules/Payment/paymentMaintenance.service.js';
 import { logger } from '../config/logger.js';
+import { runScheduledJob, registerScheduler } from './jobLock.js';
 
 const HOUR_IN_MS = 60 * 60 * 1000;
 
 let timer: NodeJS.Timeout | null = null;
 
-const runOnce = async (): Promise<void> => {
-    try {
-        await runPaymentMaintenance();
-    } catch (error) {
-        logger.error(error, 'Payment maintenance run failed');
-    }
-};
+// Reconciliation calls the gateway and moves payments between states; never
+// let two instances run it concurrently.
+const runOnce = (): Promise<void> =>
+    runScheduledJob('payment-maintenance', 30 * 60 * 1000, runPaymentMaintenance);
 
 export const schedulePaymentMaintenance = (): void => {
     // Run shortly after startup (give the DB connection a moment) and hourly.
@@ -31,6 +29,7 @@ export const schedulePaymentMaintenance = (): void => {
 
     // Never keep the process alive just for this timer.
     timer.unref?.();
+    registerScheduler({ stop: stopPaymentMaintenance });
 
     logger.info('Payment maintenance scheduler started (runs every hour)');
 };

@@ -78,6 +78,9 @@ const EnvSchema = z.object({
 
     // Serve /docs + /openapi.json in production (off unless set to "true")
     ENABLE_API_DOCS: z.string().optional(),
+    // Load testing only: 'true' disables rate limits when NODE_ENV is not
+    // 'production' (ignored in production — see middlewares/rateLimit.ts).
+    RATE_LIMIT_DISABLED: z.string().optional(),
 
 });
 

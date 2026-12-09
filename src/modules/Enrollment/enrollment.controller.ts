@@ -66,7 +66,9 @@ const getMyEnrollments = catchAsync(async (req: Request, res: Response) => {
 const getEnrollmentDetails = catchAsync(async (req: Request, res: Response) => {
     const { id, role } = req.user as any;
     const { enrollmentId } = req.params as { enrollmentId: string };
-    const isStaff = role === 'admin' || role === 'superadmin' || role === 'instructor' || role === 'employee';
+    // Employees are HR/ops staff, not teaching staff: they get no access to
+    // learners' enrollment records (name, email, phone) beyond their own.
+    const isStaff = role === 'admin' || role === 'superadmin' || role === 'instructor';
 
     const enrollment = await EnrollmentService.getEnrollmentDetails(enrollmentId, id, isStaff, role);
 

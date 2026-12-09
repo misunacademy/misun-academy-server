@@ -15,6 +15,7 @@ import { correlationId } from './middlewares/correlationId.js';
 import { requestLogger } from './middlewares/requestLogger.js';
 import { csrfProtection } from './middlewares/csrfProtection.js';
 import env from './config/env.js';
+import { getTrustedFrontendUrls } from './config/trustedOrigins.js';
 import { connectDB } from './config/database.js';
 import { logger } from './config/logger.js';
 
@@ -50,12 +51,7 @@ if (process.env.VERCEL) {
 }
 
 app.use(cors({
-    origin: [
-        env.MA_FRONTEND_URL!,
-        env.EP_FRONTEND_URL!,
-        'http://localhost:3000',
-        'http://localhost:3001',
-    ].filter(Boolean),
+    origin: getTrustedFrontendUrls(),
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'Cookie', 'x-correlation-id', 'X-CSRF-Token'],
@@ -154,11 +150,22 @@ app.use(express.json({ limit: '1mb' }));
 
 app.use('/api/v1', csrfProtection);
 
+// SSLCommerz sends every IPN from a handful of gateway IPs. Counting them
+// against the per-IP general budget would 429 real payment notifications at
+// volume, so they're exempt here and limited by their own route limiters
+// (signature / gateway validation is what actually authenticates them).
+const GATEWAY_IPN_PATHS = new Set([
+    '/payments/webhook',
+    '/bootcamp/payments/webhook',
+    '/digital-products/payments/webhook',
+]);
+
 const apiRateLimiter = createRateLimiter({
     prefix: 'api',
     windowMs: 15 * 60 * 1000,
     max: 300,
     message: 'Too many requests, please try again later',
+    skip: (req) => req.method === 'POST' && GATEWAY_IPN_PATHS.has(req.path),
 });
 
 // Cloudinary-backed uploads bypass the 1mb JSON body limit (multipart) —

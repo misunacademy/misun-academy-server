@@ -23,6 +23,7 @@ import { BootcampPurchaseStatus } from '../Bootcamp/bootcampCatalog.interface.js
 import { DigitalProductModel } from '../DigitalProduct/digitalProduct.model.js';
 import { DigitalProductOrderModel } from '../DigitalProduct/digitalProductOrder.model.js';
 import { logger } from '../../config/logger.js';
+import { toSearchPattern } from '../../utils/escapeRegExp.js';
 
 // Helper to parse numeric batch number from a batch
 const parseBatchNumber = (batch: any): number => {
@@ -354,8 +355,8 @@ const listRules = async (query: {
     if (query.isActive !== undefined && query.isActive !== 'all') {
         filter.isActive = query.isActive === 'true';
     }
-    if (query.search?.trim()) {
-        const searchRegex = new RegExp(query.search.trim(), 'i');
+    if (toSearchPattern(query.search)) {
+        const searchRegex = new RegExp(toSearchPattern(query.search), 'i');
         filter.$or = [
             { title: searchRegex },
             { note: searchRegex },
@@ -414,11 +415,11 @@ const listGrantLogs = async (query: {
         filter.status = query.status;
     }
 
-    if (query.search?.trim()) {
+    if (toSearchPattern(query.search)) {
         const matchingUsers = await UserModel.find({
             $or: [
-                { email: new RegExp(query.search.trim(), 'i') },
-                { name: new RegExp(query.search.trim(), 'i') },
+                { email: new RegExp(toSearchPattern(query.search), 'i') },
+                { name: new RegExp(toSearchPattern(query.search), 'i') },
             ],
         }).select('_id').lean();
 

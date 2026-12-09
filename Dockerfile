@@ -1,41 +1,41 @@
-# Monorepo-root build context (see docker-compose.yaml / turbo).
-# Run: docker build -f misun-academy-server/Dockerfile .
+# Self-contained build: the build context is THIS repository and npm installs
+# exactly what package-lock.json pins (the same tree CI tests).
+#   docker build -t ma-server .
+#   docker build --target dev -t ma-server:dev .
 FROM node:22-alpine AS base
-RUN corepack enable && apk add --no-cache tini
+RUN apk add --no-cache tini
 WORKDIR /app
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY misun-academy-server/package.json ./misun-academy-server/package.json
-COPY misun-academy-client/package.json ./misun-academy-client/package.json
-COPY Esun-Point-Client/package.json ./Esun-Point-Client/package.json
-RUN pnpm install --frozen-lockfile
+COPY package.json package-lock.json ./
 
-FROM base AS dev
+# All dependencies (dev included) for building and local development.
+FROM base AS deps
+RUN npm ci --no-audit --no-fund
+
+FROM deps AS dev
 ENV NODE_ENV=development
 COPY . .
 EXPOSE 5000
 ENTRYPOINT ["/sbin/tini", "--"]
-CMD ["pnpm", "--filter", "ma-server", "run", "dev"]
+CMD ["npm", "run", "dev"]
 
-FROM base AS builder
+FROM deps AS builder
 COPY . .
-RUN pnpm --filter ma-server build
+RUN npm run build
 
-# Production deps only (devDeps like jest/tsx stay in builder).
+# Production image: runtime dependencies + compiled output only.
 FROM node:22-alpine AS production
 RUN apk add --no-cache tini wget && addgroup -S app && adduser -S app -G app
 WORKDIR /app
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY misun-academy-server/package.json ./misun-academy-server/package.json
-COPY misun-academy-client/package.json ./misun-academy-client/package.json
-COPY Esun-Point-Client/package.json ./Esun-Point-Client/package.json
-RUN corepack enable && pnpm install --frozen-lockfile --prod --filter ma-server...
-COPY --from=builder /app/misun-academy-server/dist ./misun-academy-server/dist
-COPY --from=builder /app/misun-academy-server/openapi.json ./misun-academy-server/openapi.json
 ENV NODE_ENV=production
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/openapi.json ./openapi.json
 USER app
 EXPOSE 5000
-# generous start-period: first boot waits out DB retry backoff
+# Generous start period: the first boot waits out the DB connect retry backoff.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
   CMD wget -qO- http://127.0.0.1:5000/ready || exit 1
+# tini forwards SIGTERM so server.ts can shut down gracefully.
 ENTRYPOINT ["/sbin/tini", "--"]
-CMD ["node", "misun-academy-server/dist/server.js"]
+CMD ["node", "dist/server.js"]

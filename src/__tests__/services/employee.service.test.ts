@@ -103,6 +103,47 @@ describe('EmployeeService salaries', () => {
         expect(page2.salaries).toHaveLength(1);
     });
 
+    it('getMySalaries summary is all-time, not per page', async () => {
+        const emp = await createEmployee();
+        const jan: any = await EmployeeService.addSalary(addSalaryPayload(emp._id, { month: 'January' }) as any);
+        await EmployeeService.addSalary(addSalaryPayload(emp._id, { month: 'February' }) as any);
+        await EmployeeService.addSalary(addSalaryPayload(emp._id, { month: 'March', amount: 40000, bonus: 0 }) as any);
+        await EmployeeService.updateSalaryStatus(jan._id.toString(), 'Paid');
+
+        const page1: any = await EmployeeService.getMySalaries(emp._id.toString(), { page: 1, limit: 1 });
+        const page3: any = await EmployeeService.getMySalaries(emp._id.toString(), { page: 3, limit: 1 });
+
+        for (const page of [page1, page3]) {
+            expect(page.summary.totalPaid).toBe(35000);
+            expect(page.summary.pendingCount).toBe(2);
+            expect(page.summary.latestGross).toBe(40000);
+            expect(page.summary.latestBonus).toBe(0);
+        }
+    });
+
+    it('getAllSalariesAdmin summary covers all records regardless of page or status filter', async () => {
+        const emp = await createEmployee();
+        const a: any = await EmployeeService.addSalary(addSalaryPayload(emp._id, { month: 'January' }) as any);
+        await EmployeeService.addSalary(addSalaryPayload(emp._id, { month: 'February' }) as any);
+        await EmployeeService.updateSalaryStatus(a._id.toString(), 'Paid');
+
+        const res: any = await EmployeeService.getAllSalariesAdmin({ page: 1, limit: 1, status: 'Pending' });
+        expect(res.salaries).toHaveLength(1);
+        expect(res.summary).toEqual({ paidCount: 1, pendingCount: 1, totalPaid: 35000, totalBonusPaid: 5000 });
+    });
+
+    it('getAllEmployees filters by status on the server (total matches the filter)', async () => {
+        await createEmployee({ status: 'active' });
+        await createEmployee({ status: 'active' });
+        await createEmployee({ status: 'suspended' });
+
+        const suspended: any = await EmployeeService.getAllEmployees({ page: 1, limit: 10, status: 'suspended' });
+        expect(suspended.total).toBe(1);
+        const active: any = await EmployeeService.getAllEmployees({ page: 1, limit: 1, status: 'active' });
+        expect(active.total).toBe(2);
+        expect(active.totalPages).toBe(2);
+    });
+
     it('updateSalaryStatus flips status and returns existing when unchanged', async () => {
         const emp = await createEmployee();
         const salary: any = await EmployeeService.addSalary(addSalaryPayload(emp._id) as any);

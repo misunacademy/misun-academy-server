@@ -6,8 +6,8 @@ import { RecordingService } from './recording.service.js';
 import { Role } from '../../types/role.js';
 
 const createRecording = catchAsync(async (req: Request, res: Response) => {
-    const userId = (req as any).user.id;
-    const recording = await RecordingService.createRecording(req.body, userId);
+    const { id: userId, role } = (req as any).user;
+    const recording = await RecordingService.createRecording(req.body, userId, { id: userId, role });
 
     sendResponse(res, {
         statusCode: StatusCodes.CREATED,
@@ -44,7 +44,8 @@ const getAllRecordings = catchAsync(async (req: Request, res: Response) => {
 
 const getRecordingById = catchAsync(async (req: Request, res: Response) => {
     const { recordingId } = req.params as { recordingId: string };
-    const recording = await RecordingService.getRecordingById(recordingId);
+    const { id: actorId, role } = (req as any).user;
+    const recording = await RecordingService.getRecordingById(recordingId, { id: actorId, role });
 
     sendResponse(res, {
         statusCode: StatusCodes.OK,
@@ -80,8 +81,8 @@ const getStudentRecordings = catchAsync(async (req: Request, res: Response) => {
 
 const updateRecording = catchAsync(async (req: Request, res: Response) => {
     const { recordingId } = req.params as { recordingId: string };
-    const userId = (req as any).user.id;
-    const recording = await RecordingService.updateRecording(recordingId, req.body, userId);
+    const { id: userId, role } = (req as any).user;
+    const recording = await RecordingService.updateRecording(recordingId, req.body, userId, { id: userId, role });
 
     sendResponse(res, {
         statusCode: StatusCodes.OK,
@@ -93,7 +94,8 @@ const updateRecording = catchAsync(async (req: Request, res: Response) => {
 
 const deleteRecording = catchAsync(async (req: Request, res: Response) => {
     const { recordingId } = req.params as { recordingId: string };
-    await RecordingService.deleteRecording(recordingId);
+    const { id: actorId, role } = (req as any).user;
+    await RecordingService.deleteRecording(recordingId, { id: actorId, role });
 
     sendResponse(res, {
         statusCode: StatusCodes.OK,

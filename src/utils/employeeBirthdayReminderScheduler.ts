@@ -9,6 +9,7 @@ import { EmployeeProfileModel } from '../modules/Employee/employee.model.js';
 import env from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { sendEmployeeBirthdayReminderEmail } from '../services/misunAcademyEmails.js';
+import { runScheduledJob, registerScheduler } from './jobLock.js';
 
 const REMINDER_DAYS = 10;
 // Admin destination always comes from validated env — never a hardcoded address.
@@ -141,15 +142,17 @@ export const sendEmployeeBirthdayReminders = async () => {
  * Schedule employee birthday reminders (runs daily at 9 AM)
  */
 export const scheduleEmployeeBirthdayReminders = () => {
-    sendEmployeeBirthdayReminders().catch(error =>
-        logger.error('Initial employee birthday reminder check failed:', error)
-    );
+    // The per-profile "sent for year" flag is check-then-set, so two
+    // instances running at once could both send — the lock prevents that.
+    const run = () =>
+        runScheduledJob('employee-birthday-reminders', 30 * 60 * 1000, sendEmployeeBirthdayReminders);
 
-    cron.schedule(CRON_SCHEDULE, () => {
-        sendEmployeeBirthdayReminders().catch(error =>
-            logger.error('Scheduled employee birthday reminder check failed:', error)
-        );
+    void run();
+
+    const task = cron.schedule(CRON_SCHEDULE, () => {
+        void run();
     }, { timezone: CRON_TIMEZONE });
+    registerScheduler(task);
 
     logger.info(`Employee birthday reminder cron scheduled: ${CRON_SCHEDULE} (${CRON_TIMEZONE})`);
 };

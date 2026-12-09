@@ -88,4 +88,32 @@ describe('expireAbandonedBootcampPurchases', () => {
             status: BootcampPurchaseStatus.Pending,
         })).toBe(1);
     });
+
+    it('never expires manual purchases waiting for an admin, however old', async () => {
+        const bootcamp = await BootcampCatalogModel.create({
+            title: `Manual Bootcamp ${uniq()}`,
+            season: 'Season 1',
+            slug: `manual-${uniq()}`,
+            status: BootcampStatus.Completed,
+            recordedStatus: RecordedStatus.Published,
+            recordedPrice: 1000,
+            liveFee: 0,
+        });
+        for (const method of ['PhonePe_Manual', 'manual']) {
+            const user = await createUser({ email: `bootcamp-manual-${uniq()}@example.com` });
+            await BootcampPurchaseModel.create({
+                user: user._id,
+                bootcamp: bootcamp._id,
+                amount: 750,
+                method,
+                transactionId: `PP-${uniq()}`,
+                status: BootcampPurchaseStatus.Pending,
+                createdAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000),
+            });
+        }
+
+        const result = await expireAbandonedBootcampPurchases({ olderThanMinutes: 60 });
+        expect(result).toMatchObject({ checked: 0, expired: 0 });
+        expect(await BootcampPurchaseModel.countDocuments({ status: BootcampPurchaseStatus.Pending })).toBe(2);
+    });
 });

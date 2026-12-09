@@ -7,6 +7,7 @@
 import { BatchModel } from '../modules/Batch/batch.model.js';
 import { BatchStatus } from '../types/common.js';
 import {logger} from '../config/logger.js';
+import { runScheduledJob, registerScheduler, intervalHandle } from './jobLock.js';
 
 /**
  * Transition batches based on current date
@@ -75,18 +76,16 @@ export const autoTransitionBatches = async (): Promise<{
  * Call this in your server startup
  */
 export const scheduleBatchTransitions = () => {
+  const run = () => runScheduledJob('batch-auto-transition', 15 * 60 * 1000, autoTransitionBatches);
+
   // Run immediately on startup
-  autoTransitionBatches().catch((error: any) => {
-    logger.error('Initial batch transition failed: ' + (error?.message || String(error)));
-  });
+  void run();
 
   // Run every hour
   const HOUR_IN_MS = 60 * 60 * 1000;
-  setInterval(() => {
-    autoTransitionBatches().catch((error: any) => {
-      logger.error('Scheduled batch transition failed: ' + (error?.message || String(error)));
-    });
-  }, HOUR_IN_MS);
+  const timer = setInterval(() => void run(), HOUR_IN_MS);
+  timer.unref?.();
+  registerScheduler(intervalHandle(timer));
 
   logger.info('Batch auto-transition scheduler started (runs every hour)');
 };

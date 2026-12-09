@@ -30,6 +30,9 @@ export async function connectTestDB(): Promise<void> {
       storageEngine: 'wiredTiger',
       dbName: 'test',
     },
+    // The default 10s launch timeout flakes on busy machines / CI runners
+    // ("Instance failed to start within 10000ms"); give mongod more room.
+    instanceOpts: [{ launchTimeout: 60_000 }],
   });
   const uri = replSet.getUri();
   await mongoose.connect(uri);

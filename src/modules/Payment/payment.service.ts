@@ -1968,27 +1968,75 @@ const reVerifyPaymentWithGateway = async (
 
 // ─── SSLCOMMERZ WEBHOOK SIGNATURE VERIFICATION ───
 
-const verifyWebhookSignature = (params: {
-    status: string;
-    val_id: string;
-    tran_id: string;
-    amount: string;
-    currency: string;
-    verify_key: string;
-    verify_sign: string;
-}): boolean => {
-    const keys = params.verify_key.split(',');
-    let concatString = env.SSL_STORE_PASSWORD;
-    for (const key of keys) {
-        concatString += (params as any)[key] || '';
+const md5 = (value: string) => crypto.createHash('md5').update(value).digest('hex');
+
+const safeEqualHex = (a: string, b: string): boolean => {
+    const bufA = Buffer.from(String(a ?? ''));
+    const bufB = Buffer.from(b);
+    return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+};
+
+// Fields every genuine IPN signs; an attacker-chosen `verify_key` that omits
+// them must not be able to "sign" an IPN about a different payment.
+const REQUIRED_SIGNED_FIELDS = ['tran_id', 'val_id', 'amount', 'currency'];
+
+/**
+ * Verify an SSLCommerz IPN signature (`verify_sign` / `verify_key`).
+ *
+ * Documented algorithm (SSLCommerz integration guide, `_SSLCOMMERZ_hash_verify`):
+ *   1. take every field named in `verify_key` from the POST body,
+ *   2. add `store_passwd = md5(store_password)`,
+ *   3. sort the pairs by key and join as `k1=v1&k2=v2…`,
+ *   4. `md5(joined) === verify_sign`.
+ *
+ * The previous implementation (`md5(password + values…)`) does not match
+ * that scheme and most likely rejected genuine IPNs. It is still accepted
+ * as a fallback, with a warning, so a deploy can't silently break IPNs if
+ * the gateway does use it — remove the fallback once logs show no
+ * `webhook_signature_legacy_match` events.
+ *
+ * Note: a valid signature is not proof of payment — finalisation still
+ * re-validates `val_id` with the gateway and checks tran_id/amount/currency.
+ */
+const verifyWebhookSignature = (body: Record<string, unknown>): boolean => {
+    const verifyKey = typeof body.verify_key === 'string' ? body.verify_key : '';
+    const verifySign = typeof body.verify_sign === 'string' ? body.verify_sign : '';
+    const storePassword = env.SSL_STORE_PASSWORD;
+    if (!verifyKey || !verifySign || !storePassword) return false;
+
+    const keys = verifyKey.split(',').map((k) => k.trim()).filter(Boolean);
+    if (!REQUIRED_SIGNED_FIELDS.every((field) => keys.includes(field))) {
+        return false;
     }
-    const expectedSign = crypto
-        .createHash('md5')
-        .update(concatString)
-        .digest('hex');
-    const a = Buffer.from(params.verify_sign);
-    const b = Buffer.from(expectedSign);
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
+
+    const valueOf = (key: string) => {
+        const v = body[key];
+        return v === undefined || v === null ? '' : String(v);
+    };
+
+    const pairs: Record<string, string> = {};
+    for (const key of keys) pairs[key] = valueOf(key);
+    pairs.store_passwd = md5(storePassword);
+    const hashString = Object.keys(pairs)
+        .sort()
+        .map((key) => `${key}=${pairs[key]}`)
+        .join('&');
+
+    if (safeEqualHex(verifySign, md5(hashString))) {
+        return true;
+    }
+
+    // Legacy scheme — see doc comment above.
+    const legacy = md5(storePassword + keys.map(valueOf).join(''));
+    if (safeEqualHex(verifySign, legacy)) {
+        logger.warn(
+            { event: 'webhook_signature_legacy_match', tran_id: valueOf('tran_id') },
+            'SSLCommerz IPN matched the legacy signature scheme'
+        );
+        return true;
+    }
+
+    return false;
 };
 
 // ─── SSLCOMMERZ GATEWAY STATUS MAPPER ───

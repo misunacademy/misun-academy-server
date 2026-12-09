@@ -9,3 +9,6 @@ dist/
 *.tsbuildinfo
 graphify-out/
 .env.prod
+
+# k6 output
+load/summary.json

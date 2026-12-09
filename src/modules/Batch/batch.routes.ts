@@ -40,11 +40,8 @@ router.post(
 );
 
 // Trigger auto-transition (admin manually, or Vercel Cron with Bearer CRON_SECRET)
-router.all(
-    '/auto-transition/run',
-    allowCronSecret,
-    BatchController.runAutoTransition
-);
+router.get('/auto-transition/run', allowCronSecret, BatchController.runAutoTransition);
+router.post('/auto-transition/run', allowCronSecret, BatchController.runAutoTransition);
 
 // Delete batch
 router.delete(
